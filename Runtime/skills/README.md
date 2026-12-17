@@ -13,7 +13,7 @@ todo (as skills de blocos e a `visual-design` do Studio foram retiradas de prop√
 | Upstream | Skills | Licen√ßa |
 |---|---|---|
 | [WordPress/agent-skills](https://github.com/WordPress/agent-skills) | `wordpress-router`, `wp-project-triage`, `wp-plugin-development`, `wp-rest-api`, `wp-wpcli-and-ops`, `wp-performance`, `wp-phpstan` | GPL-2.0-or-later |
-| [Automattic/studio](https://github.com/Automattic/studio) (`packages/agent/node/skills`) | `need-for-speed`, `rank-me-up` | GPL-2.0-or-later |
+| [Automattic/studio](https://github.com/Automattic/studio) (`packages/agent/core/skills`) | `need-for-speed`, `rank-me-up` | GPL-2.0-or-later |
 | [MengTo/Skills](https://github.com/MengTo/Skills) | `no-ai-design-slop`, `audit-ai-design-slop`, `animation-systems` | MIT |
 | [pbakaus/impeccable](https://github.com/pbakaus/impeccable) | `impeccable` + o motor | Apache-2.0 |
 

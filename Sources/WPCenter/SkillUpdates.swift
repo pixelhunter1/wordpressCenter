@@ -133,8 +133,7 @@ final class SkillUpdater: ObservableObject {
                 var skills: [SkillChange] = []
                 for item in upstream.skills {
                     let from = SiteStore.shared.skillSource(item.id)
-                    let to = root.appendingPathComponent(item.path)
-                    guard FileManager.default.fileExists(atPath: to.path) else {
+                    guard let to = Self.locate(item.path, in: root) else {
                         throw AppError("Em \(upstream.repo) já não existe \(item.path).")
                     }
                     // Compara-se o que vai ser instalado, correções incluídas: sem isto as skills que temos patches
@@ -156,6 +155,24 @@ final class SkillUpdater: ObservableObject {
         }
     }
 
+    /// Onde a skill está no repositório descarregado. O Studio mudou-a de pasta três vezes num mês, por isso quando
+    /// o caminho do manifesto falha procura-se a pasta com o mesmo nome e um SKILL.md, a mais próxima do caminho antigo.
+    static func locate(_ path: String, in root: URL) -> URL? {
+        let files = FileManager.default
+        let direct = root.appendingPathComponent(path)
+        if files.fileExists(atPath: direct.path) { return direct }
+        let old = path.split(separator: "/")
+        var best: (score: Int, path: String)?
+        for candidate in ((try? files.subpathsOfDirectory(atPath: root.path)) ?? []).sorted() {
+            let parts = candidate.split(separator: "/")
+            guard parts.last == old.last,
+                  files.fileExists(atPath: root.appendingPathComponent(candidate + "/SKILL.md").path) else { continue }
+            let score = zip(old, parts).prefix { $0 == $1 }.count
+            if best == nil || score > best!.score { best = (score, candidate) }
+        }
+        return best.map { root.appendingPathComponent($0.path) }
+    }
+
     // MARK: Aplicar
 
     func apply() async {
@@ -172,7 +189,9 @@ final class SkillUpdater: ObservableObject {
             for staged in staged {
                 guard var upstream = manifest.upstreams[staged.key] else { continue }
                 for item in upstream.skills {
-                    let source = staged.root.appendingPathComponent(item.path)
+                    guard let source = Self.locate(item.path, in: staged.root) else {
+                        throw AppError("Em \(upstream.repo) já não existe \(item.path).")
+                    }
                     let target = destination.appendingPathComponent(item.id)
                     try? FileManager.default.removeItem(at: target)
                     try FileManager.default.copyItem(at: source, to: target)

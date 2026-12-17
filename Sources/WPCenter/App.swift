@@ -181,6 +181,17 @@ enum SelfTest {
                   && SkillUpdater.engineDigest(in: sums, version: "0.1.19", asset: "impeccable-darwin-arm64") == nil,
                   "o digest do motor vem da linha da versão e do asset certos")
 
+            // Regressão: o Studio muda as skills de pasta; acha-se pelo nome, a mais próxima do caminho antigo.
+            let moved = FileManager.default.temporaryDirectory.appendingPathComponent("wpc-moved-\(UUID().uuidString)")
+            for folder in ["packages/agent/core/skills/x", "plugins/other/skills/x"] {
+                try? FileManager.default.createDirectory(at: moved.appendingPathComponent(folder), withIntermediateDirectories: true)
+                try? "x".write(to: moved.appendingPathComponent(folder + "/SKILL.md"), atomically: true, encoding: .utf8)
+            }
+            check(SkillUpdater.locate("packages/agent/node/skills/x", in: moved)?.path.hasSuffix("packages/agent/core/skills/x") == true
+                  && SkillUpdater.locate("packages/agent/node/skills/y", in: moved) == nil,
+                  "uma skill que mudou de pasta no upstream é encontrada pelo nome")
+            try? FileManager.default.removeItem(at: moved)
+
             // Regressão: o enumerador devolve /private/var/… para uma raiz em /var/… — uma cópia igual à origem na
             // pasta temporária (onde os tarballs são abertos) não pode parecer toda diferente.
             let copy = FileManager.default.temporaryDirectory.appendingPathComponent("wpcenter-skill-copy-\(UUID().uuidString)")
