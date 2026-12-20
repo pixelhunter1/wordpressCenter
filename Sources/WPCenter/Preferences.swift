@@ -47,6 +47,8 @@ enum Prefs {
     static let exportDirectoryKey = "exportDirectory"
     static let askExportLocationKey = "askExportLocation"
     static let disabledSkillsKey = "disabledSkills"
+    /// Domínio do utilizador na Cloudflare para links de partilha fixos; vazio = link temporário, sem conta.
+    static let shareDomainKey = "shareDomain"
     /// Secções da barra lateral abertas ou recolhidas (com muitos sites, recolhe-se a que não se está a usar).
     static let localSitesExpandedKey = "localSitesExpanded"
     static let liveSitesExpandedKey = "liveSitesExpanded"
@@ -56,6 +58,9 @@ enum Prefs {
     static var launchBehavior: LaunchBehavior { LaunchBehavior(rawValue: defaults.string(forKey: launchBehaviorKey) ?? "") ?? .none }
     static var quitBehavior: QuitBehavior { QuitBehavior(rawValue: defaults.string(forKey: quitBehaviorKey) ?? "") ?? .stop }
     static var showsMenuBar: Bool { defaults.bool(forKey: showMenuBarKey) }
+    static var shareDomain: String {
+        (defaults.string(forKey: shareDomainKey) ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+    }
 
     static var lastRunningSites: [UUID] {
         get { (defaults.stringArray(forKey: lastRunningSitesKey) ?? []).compactMap(UUID.init(uuidString:)) }

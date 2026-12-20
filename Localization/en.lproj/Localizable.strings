@@ -576,3 +576,12 @@
 "A aplicar aos sites…" = "Applying to the sites…";
 "A correção local a %@/%@ já não encontra o que corrige." = "The local patch to %@/%@ can no longer find what it fixes.";
 "A correção local a %@/%@ não encontrou o ficheiro." = "The local patch to %@/%@ couldn't find the file.";
+"Autorize primeiro o domínio em Definições → Avançado." = "First authorize the domain in Settings → Advanced.";
+"Abre o link fixo %@ no seu domínio (Cloudflare). O endereço é sempre o mesmo; só responde enquanto a partilha estiver aberta." = "Opens the fixed link %@ on your domain (Cloudflare). The address is always the same; it only responds while sharing is open.";
+"Domínio" = "Domain";
+"Cloudflare autorizada neste Mac" = "Cloudflare authorized on this Mac";
+"Cloudflare por autorizar" = "Cloudflare not authorized yet";
+"Autorizar de novo…" = "Authorize Again…";
+"Autorizar…" = "Authorize…";
+"Partilha com domínio próprio" = "Sharing with Your Own Domain";
+"Opcional. Com um domínio seu na Cloudflare, cada site é partilhado sempre no mesmo endereço (nome-wp.dominio) e o link sobrevive à suspensão do Mac. Sem domínio, a partilha usa um link temporário, sem conta." = "Optional. With a domain of yours on Cloudflare, each site is always shared at the same address (name-wp.domain) and the link survives your Mac going to sleep. Without a domain, sharing uses a temporary link, no account needed.";

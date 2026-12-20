@@ -438,6 +438,13 @@ enum SelfTest {
             let shared = Runtime.output("/usr/bin/curl", ["-s", "-H", "Host: teste-wpc.trycloudflare.com", "http://127.0.0.1:\(site.port)/"])
             check(shared.contains("https://teste-wpc.trycloudflare.com") && !shared.contains("localhost:\(site.port)"),
                   "pelo link de partilha o site usa o endereço público")
+            let owned = Runtime.output("/usr/bin/curl", ["-s", "-H", "Host: teste-wp.exemplo.pt", "-H", "CF-Ray: 1",
+                                                         "http://127.0.0.1:\(site.port)/"])
+            let plain = Runtime.output("/usr/bin/curl", ["-s", "-H", "Host: teste-wp.exemplo.pt", "http://127.0.0.1:\(site.port)/"])
+            check(owned.contains("https://teste-wp.exemplo.pt") && !owned.contains("localhost:\(site.port)")
+                  && !plain.contains("https://teste-wp.exemplo.pt"),
+                  "pelo link fixo num domínio próprio o site usa esse endereço, só com o cabeçalho da Cloudflare")
+            check(SiteStore.shareHost(for: "Olá Mundo!", domain: "exemplo.pt") == "ola-mundo-wp.exemplo.pt", "endereço fixo de partilha")
 
             // Entrada automática: o código entra uma vez; reutilizado, é recusado.
             let loginURL = try await store.adminLoginURL(site)

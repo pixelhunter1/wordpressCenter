@@ -10,7 +10,10 @@ if ( ! function_exists( 'wp_get_environment_type' ) || 'local' !== wp_get_enviro
 
 // O cloudflared liga-se ao site a partir do próprio Mac e mantém o Host público do link.
 $wpcenter_host = strtolower( $_SERVER['HTTP_HOST'] ?? '' );
-if ( ! preg_match( '/^[a-z0-9-]+\.trycloudflare\.com$/', $wpcenter_host )
+// Num domínio do utilizador (túnel com nome) o Host é qualquer um: reconhece-se pelo cabeçalho que a Cloudflare junta.
+$wpcenter_tunnel = preg_match( '/^[a-z0-9-]+\.trycloudflare\.com$/', $wpcenter_host )
+	|| ( isset( $_SERVER['HTTP_CF_RAY'] ) && preg_match( '/^[a-z0-9-]+(\.[a-z0-9-]+)+$/', $wpcenter_host ) );
+if ( ! $wpcenter_tunnel
 	|| ! in_array( $_SERVER['REMOTE_ADDR'] ?? '', array( '127.0.0.1', '::1' ), true ) ) {
 	return;
 }

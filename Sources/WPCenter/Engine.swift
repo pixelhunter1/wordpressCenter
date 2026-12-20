@@ -775,14 +775,36 @@ final class SiteStore: ObservableObject {
 
     /// Link público de um site. `url` fica nil enquanto o link ainda não existe no DNS.
     struct SiteShare {
-        let process: Process
+        /// nil enquanto o túnel com nome ainda está a ser criado na Cloudflare.
+        var process: Process?
         var url: URL?
+    }
+
+    /// Autorização do `cloudflared tunnel login`: só existe quando o utilizador quis partilhar no seu domínio.
+    nonisolated static var cloudflareCert: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cloudflared/cert.pem")
+    }
+
+    /// Endereço fixo do site no domínio do utilizador. Um só nível de subdomínio (o certificado grátis da Cloudflare
+    /// não cobre mais) e o sufixo -wp, para uma única rota `*-wp.dominio/*` poder isentar as partilhas de um Worker.
+    nonisolated static func shareHost(for name: String, domain: String) -> String {
+        "\(slug(name))-wp.\(domain)"
+    }
+
+    nonisolated static func tunnelName(_ id: Site.ID) -> String { "wpcenter-\(id.uuidString.lowercased())" }
+
+    /// Abre o navegador para autorizar um domínio na Cloudflare e espera pelo certificado.
+    nonisolated static func cloudflareLogin() async throws {
+        let (code, output) = try await Runtime.exec(Runtime.cloudflared, ["tunnel", "login"])
+        guard code == 0 || FileManager.default.fileExists(atPath: cloudflareCert.path) else { throw AppError(verbatim: output) }
     }
 
     @Published private(set) var shares: [Site.ID: SiteShare] = [:]
 
     /// Abre um link https://….trycloudflare.com para o site, iniciando-o se estiver parado.
     /// É a única ligação para fora do Mac, e só a pedido: sem conta, termina com stopSharing, ao parar o site ou ao sair.
+    /// Com um domínio nas Preferências o link é fixo (túnel com nome): o túnel e o registo DNS ficam na Cloudflare
+    /// entre partilhas, por isso o endereço é sempre o mesmo e sobrevive à suspensão do Mac.
     func share(_ site: Site) async {
         guard shares[site.id] == nil else { return }
         if !isRunning(site) { await start(site) }
@@ -793,9 +815,28 @@ final class SiteStore: ObservableObject {
             FileManager.default.createFile(atPath: logURL.path, contents: nil)
             let log = try FileHandle(forWritingTo: logURL) // num ficheiro: um pipe por ler encheria e bloquearia o túnel
 
+            var arguments = ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(site.port)"]
+            var fixed: URL?
+            let domain = Prefs.shareDomain
+            if !domain.isEmpty {
+                guard FileManager.default.fileExists(atPath: Self.cloudflareCert.path) else {
+                    throw AppError("Autorize primeiro o domínio em Definições → Avançado.")
+                }
+                shares[site.id] = SiteShare()
+                let tunnel = Self.tunnelName(site.id), host = Self.shareHost(for: site.name, domain: domain)
+                let (created, createOutput) = try await Runtime.exec(Runtime.cloudflared, ["tunnel", "create", tunnel])
+                guard created == 0 || createOutput.contains("already exists") else { throw AppError(verbatim: createOutput) }
+                // Sem --overwrite-dns: um registo que já exista com outro destino dá erro, nunca é substituído.
+                let (routed, routeOutput) = try await Runtime.exec(Runtime.cloudflared, ["tunnel", "route", "dns", tunnel, host])
+                guard routed == 0 else { throw AppError(verbatim: routeOutput) }
+                guard shares[site.id] != nil else { return } // cancelada enquanto preparava
+                arguments = ["tunnel", "--no-autoupdate", "run", "--url", "http://127.0.0.1:\(site.port)", tunnel]
+                fixed = URL(string: "https://\(host)")
+            }
+
             let p = Process()
             p.executableURL = Runtime.cloudflared
-            p.arguments = ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(site.port)"]
+            p.arguments = arguments
             p.standardOutput = log
             p.standardError = log
             let id = site.id, name = site.name
@@ -814,7 +855,8 @@ final class SiteStore: ObservableObject {
             for _ in 0..<120 where url == nil && shares[id]?.process === p { // até 30 s
                 try? await Task.sleep(for: .milliseconds(250))
                 let text = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
-                url = text.firstMatch(of: #/https://[a-z0-9-]+\.trycloudflare\.com/#).flatMap { URL(string: String($0.output)) }
+                url = fixed.map { text.contains("Registered tunnel connection") ? $0 : nil }
+                    ?? text.firstMatch(of: #/https://[a-z0-9-]+\.trycloudflare\.com/#).flatMap { URL(string: String($0.output)) }
             }
             guard shares[id]?.process === p else { return } // terminada enquanto abria
             guard let url, let host = url.host else {
@@ -839,11 +881,11 @@ final class SiteStore: ObservableObject {
     }
 
     func stopSharing(_ site: Site) {
-        shares.removeValue(forKey: site.id)?.process.terminate()
+        shares.removeValue(forKey: site.id)?.process?.terminate()
     }
 
     private func stopAllSharing() {
-        shares.values.forEach { $0.process.terminate() }
+        shares.values.forEach { $0.process?.terminate() }
         shares.removeAll()
     }
 
@@ -1301,6 +1343,10 @@ final class SiteStore: ObservableObject {
         }
         sites.removeAll { $0.id == site.id }
         try? save()
+        // O túnel fixo do site deixa de fazer falta. O registo DNS fica: o cloudflared não apaga registos.
+        if FileManager.default.fileExists(atPath: Self.cloudflareCert.path) {
+            Task.detached { _ = try? await Runtime.exec(Runtime.cloudflared, ["tunnel", "delete", "-f", Self.tunnelName(site.id)]) }
+        }
     }
 
     // MARK: Utilitários

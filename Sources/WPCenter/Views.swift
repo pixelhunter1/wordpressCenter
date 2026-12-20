@@ -825,7 +825,13 @@ private struct SharePopover: View {
                     Button("Cancelar") { store.stopSharing(site) }
                 }
             } else {
-                Text("Cria um link público temporário (Cloudflare), sem conta. Funciona só enquanto estiver aberto e termina ao parar o site ou sair do WP Center.")
+                Group {
+                    if Prefs.shareDomain.isEmpty {
+                        Text("Cria um link público temporário (Cloudflare), sem conta. Funciona só enquanto estiver aberto e termina ao parar o site ou sair do WP Center.")
+                    } else {
+                        Text("Abre o link fixo \(SiteStore.shareHost(for: site.name, domain: Prefs.shareDomain)) no seu domínio (Cloudflare). O endereço é sempre o mesmo; só responde enquanto a partilha estiver aberta.")
+                    }
+                }
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
@@ -2109,6 +2115,10 @@ private struct AdvancedSettings: View {
     @EnvironmentObject var store: SiteStore
     @State private var cliInstalled = CLI.isInstalled
     @State private var cliError: String?
+    @AppStorage(Prefs.shareDomainKey) private var shareDomain = ""
+    @State private var cloudflareReady = FileManager.default.fileExists(atPath: SiteStore.cloudflareCert.path)
+    @State private var authorizing = false
+    @State private var shareError: String?
 
     var body: some View {
         Form {
@@ -2124,6 +2134,30 @@ private struct AdvancedSettings: View {
                     ErrorText(cliError)
                 } else {
                     Text("wpc wp …, wpc start, wpc status, wpc admin e wpc export no terminal e para agentes de IA. Abra um novo terminal depois de ativar.")
+                }
+            }
+            Section {
+                TextField("Domínio", text: $shareDomain, prompt: Text(verbatim: "exemplo.com"))
+                    .autocorrectionDisabled()
+                LabeledContent(cloudflareReady ? L("Cloudflare autorizada neste Mac") : L("Cloudflare por autorizar")) {
+                    if authorizing { ProgressView().controlSize(.small) }
+                    Button(cloudflareReady ? L("Autorizar de novo…") : L("Autorizar…")) {
+                        authorizing = true
+                        Task {
+                            do { try await SiteStore.cloudflareLogin(); shareError = nil } catch { shareError = error.localizedDescription }
+                            cloudflareReady = FileManager.default.fileExists(atPath: SiteStore.cloudflareCert.path)
+                            authorizing = false
+                        }
+                    }
+                    .disabled(authorizing)
+                }
+            } header: {
+                Text("Partilha com domínio próprio")
+            } footer: {
+                if let shareError {
+                    ErrorText(shareError)
+                } else {
+                    Text("Opcional. Com um domínio seu na Cloudflare, cada site é partilhado sempre no mesmo endereço (nome-wp.dominio) e o link sobrevive à suspensão do Mac. Sem domínio, a partilha usa um link temporário, sem conta.")
                 }
             }
             Section("Incluído na app") {
