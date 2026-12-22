@@ -246,9 +246,10 @@ and another WP Center are imported the same way (`wpc import <file>` from Termin
 
 To move a site to WP Center on another Mac, use **For another WP Center** in the site's **Export** card
 (or `wpc export --wpcenter`). It writes one `.zip` with the files, the database, the PHP version and the database
-engine; import it there with **File → Import Site…**. `wp-config.php`, with the database password and
-security keys, is left out and a new one is created on import. The file still holds the whole site and its database, so
-treat it as private.
+engine; import it there with **File → Import Site…**. `wp-config.php`, with the database password and security keys,
+is left out and a new one is created on import; your own settings in it, such as `WP_DEBUG_LOG`, are kept. The file
+holds the whole site, its database and those settings, which can include plugin keys or passwords, so treat it as
+private.
 
 ### 8. Manage your live sites
 

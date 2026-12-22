@@ -66,13 +66,15 @@ extension SiteStore {
         let info: [String: Any] = [
             "format": 1, "app": Runtime.appVersion, "name": site.name, "php": site.php, "wordpress": site.wpVersion,
             "url": site.url.absoluteString, "database": ["engine": db.engine.rawValue, "version": db.targetVersion],
+            "settings": await Self.ownSettings(in: site.folder),
         ]
         try JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted, .sortedKeys])
             .write(to: scratch.appendingPathComponent("wpcenter.json"))
 
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         // A pasta do site entra como `site/` sem a copiar; os backups do WPvivid já exportados ficam de fora (podem ser enormes).
-        // O wp-config.php também: tem a palavra-passe da base de dados e as chaves de segurança, e a importação cria um novo.
+        // O wp-config.php também: tem a palavra-passe da base de dados e as chaves de segurança, e a importação cria um novo
+        // com as definições próprias do site, que vão no wpcenter.json.
         // Só a pasta inteira muda de nome: com `^pasta`, um site na pasta "wp" transformava o wpcenter.json em sitecenter.json.
         let pattern = NSRegularExpression.escapedPattern(for: folderName)
         let (status, out) = try await Runtime.exec(URL(fileURLWithPath: "/usr/bin/tar"), [
@@ -145,7 +147,10 @@ extension SiteStore {
 
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            var settings = content.settings
             if fm.fileExists(atPath: content.wordpress.appendingPathComponent("wp-includes").path) {
+                // Antes de mover a pasta: o wp-config.php muda de sítio com ela e é substituído por um novo.
+                if settings.isEmpty { settings = await Self.ownSettings(in: content.wordpress) }
                 try fm.moveItem(at: content.wordpress, to: folder)
             } else {
                 try fm.copyItem(at: Runtime.wordpress, to: folder)
@@ -155,8 +160,10 @@ extension SiteStore {
 
             let configURL = folder.appendingPathComponent("wp-config.php")
             let original = content.wpConfig.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+            // Sem SQL (SQLite) o prefixo das tabelas só se sabe pelo wp-config.
+            let prefix = content.tablePrefix ?? (settings["table_prefix"] as? String) ?? "wp_"
             var config = original ?? Self.wpConfig(for: db)
-                .replacingOccurrences(of: "$table_prefix = 'wp_';", with: "$table_prefix = '\(content.tablePrefix)';")
+                .replacingOccurrences(of: "$table_prefix = 'wp_';", with: "$table_prefix = \(Self.phpQuote(prefix));")
             if db.engine.needsServer {
                 // Restos do SQLite do Studio: o drop-in levaria o WordPress para uma base de dados SQLite vazia em vez da nossa.
                 let dropIn = folder.appendingPathComponent("wp-content/db.php")
@@ -164,7 +171,8 @@ extension SiteStore {
                 try await prepareDatabase(&db)
                 config = Self.settingDatabase(db, in: config)
             }
-            try Self.addingLocalDefaults(to: config).write(to: configURL, atomically: true, encoding: .utf8)
+            config = Self.addingLocalDefaults(to: config)
+            try config.write(to: configURL, atomically: true, encoding: .utf8)
             if db.engine.needsServer {
                 try await Self.confirmDatabase(db, in: folder)
                 try await Self.load(content.sql, into: db)
@@ -180,6 +188,8 @@ extension SiteStore {
                 site.adminUser = result.user ?? site.adminUser
                 site.adminPassword = password
             }
+            // Só no fim: com o WP_DEBUG ligado, os avisos do PHP misturavam-se nas respostas do WP-CLI de que os passos acima precisam.
+            if original == nil { try Self.addingSettings(settings, to: config).write(to: configURL, atomically: true, encoding: .utf8) }
             site.phpVersion = content.php
             try add(site)
             return site
@@ -252,9 +262,11 @@ extension SiteStore {
         let wpConfig: URL?
         let sql: [URL]
         let php: String
-        let tablePrefix: String
-        /// Só nas exportações da WP Center: o motor e a versão de origem.
+        /// Nil sem SQL (SQLite).
+        let tablePrefix: String?
+        /// Só nas exportações da WP Center: o motor e a versão de origem, e as definições próprias do wp-config.php.
         var database: DatabaseConfig?
+        var settings: [String: Any] = [:]
     }
 
     /// Encontra o conteúdo do export, também quando o zip tem tudo dentro de uma pasta.
@@ -287,10 +299,11 @@ extension SiteStore {
             : exists(base, ExportOrigin.wpvivid.marker) ? .wpvivid
             : exists(base, "app/public/wp-content") ? .local : .studio
         let wordpress: URL, sql: [URL], php: String?
-        var database: DatabaseConfig?
+        var database: DatabaseConfig?, settings: [String: Any] = [:]
         switch origin {
         case .wpcenter:
             let info = json(base.appendingPathComponent(origin.marker)) ?? [:]
+            settings = info["settings"] as? [String: Any] ?? [:]
             wordpress = base.appendingPathComponent("site")
             sql = exists(base, "database.sql") ? [base.appendingPathComponent("database.sql")] : []
             php = info["php"] as? String
@@ -318,7 +331,7 @@ extension SiteStore {
         }
         let config = wordpress.appendingPathComponent("wp-config.php")
         return ExportContent(origin: origin, wordpress: wordpress, wpConfig: fm.fileExists(atPath: config.path) ? config : nil, sql: sql,
-                             php: phpVersion(php), tablePrefix: sql.first.flatMap(tablePrefix) ?? "wp_", database: database)
+                             php: phpVersion(php), tablePrefix: sql.first.flatMap(tablePrefix), database: database, settings: settings)
     }
 
     /// "8.2.27" → "8.2"; a incluída se o site usar uma versão que não temos.
@@ -375,14 +388,54 @@ extension SiteStore {
     /// Lê os valores que valem mesmo, sem carregar o WordPress, e para se não forem os da cópia: os passos seguintes trocam
     /// endereços e a palavra-passe do administrador, e fariam-no na base de dados do site original.
     private static func confirmDatabase(_ db: DatabaseConfig, in folder: URL) async throws {
-        let (_, out) = try await Runtime.phpStatus([Runtime.wpCli.path, "config", "list", "DB_NAME", "DB_HOST", "--strict", "--format=json"], cwd: folder)
+        let values = try await configValues(["DB_NAME", "DB_HOST", "--strict"], in: folder)
+        guard values["DB_NAME"] as? String == db.name, values["DB_HOST"] as? String == hostAndPort(db) else {
+            throw AppError("A importação parou para proteger a base de dados original: o wp-config.php deste site vai buscar a ligação a outro lado. Escreva DB_NAME, DB_USER, DB_PASSWORD e DB_HOST diretamente no wp-config.php do site de origem e exporte de novo.")
+        }
+    }
+
+    /// As constantes do wp-config.php já calculadas, e o prefixo das tabelas, sem carregar o WordPress.
+    /// As outras variáveis não: um `$db_password` solto ia parar ao ficheiro exportado.
+    private static func configValues(_ args: [String] = [], in folder: URL) async throws -> [String: Any] {
+        let (_, out) = try await Runtime.phpStatus([Runtime.wpCli.path, "config", "list"] + args + ["--format=json"], cwd: folder)
         let json = out.split(separator: "\n").last { $0.hasPrefix("[{") }
         guard json != nil || out.contains("No matching entries") else { throw AppError(verbatim: out) }
         let list = json.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [[String: Any]] } ?? []
-        func value(_ key: String) -> String? { list.first { $0["name"] as? String == key }?["value"] as? String }
-        guard value("DB_NAME") == db.name, value("DB_HOST") == hostAndPort(db) else {
-            throw AppError("A importação parou para proteger a base de dados original: o wp-config.php deste site vai buscar a ligação a outro lado. Escreva DB_NAME, DB_USER, DB_PASSWORD e DB_HOST diretamente no wp-config.php do site de origem e exporte de novo.")
+        return Dictionary(list.filter { $0["type"] as? String == "constant" || $0["name"] as? String == "table_prefix" }.compactMap { item in (item["name"] as? String).flatMap { name in item["value"].map { (name, $0) } } },
+                          uniquingKeysWith: { $1 })
+    }
+
+    /// As definições que o utilizador ou os plugins puseram no wp-config.php e que fazem sentido numa cópia.
+    /// Se o wp-config não se conseguir ler, a cópia faz-se na mesma, com as definições normais.
+    private static func ownSettings(in folder: URL) async -> [String: Any] {
+        portableSettings((try? await configValues(in: folder)) ?? [:])
+    }
+
+    /// Fica de fora o que prenderia a cópia ao original: ligação, chaves, endereços, cookies, multisite, cache de páginas e caminhos.
+    static func portableSettings(_ values: [String: Any]) -> [String: Any] {
+        let bound = #/(DB_|FORCE_SSL_|COOKIE).*|FQDB(DIR)?|(SECURE_AUTH|AUTH|LOGGED_IN|NONCE)_(KEY|SALT)|.*COOKIE_PATH|(DOMAIN|PATH|SITE_ID|BLOG_ID)_CURRENT_SITE|MULTISITE|SUBDOMAIN_INSTALL|SUNRISE|WP_CACHE|WP_HOME|WP_SITEURL|WP_ENVIRONMENT_TYPE|AUTOMATIC_UPDATER_DISABLED|ABSPATH/#
+        return values.filter { name, value in
+            guard name.wholeMatch(of: #/[A-Za-z_][A-Za-z0-9_]*/#) != nil, name.wholeMatch(of: bound) == nil else { return false }
+            if let text = value as? String { return !text.contains("://") && text.prefixMatch(of: #/\/([^\/]+\/|$)/#) == nil }
+            return value is NSNumber
         }
+    }
+
+    /// Junta as definições próprias a um wp-config gerado pela app.
+    static func addingSettings(_ settings: [String: Any], to config: String) -> String {
+        var config = config, lines: [String] = []
+        for (name, value) in portableSettings(settings).sorted(by: { $0.key < $1.key }) where name != "table_prefix" {
+            // O que separa os sites numa cache partilhada (Redis) tem de ser outro: com o mesmo, a cópia lia e estragava a do original.
+            let text = ["WP_CACHE_KEY_SALT", "WP_REDIS_PREFIX"].contains(name) ? randomPassword(length: 32) : value as? String
+            guard let literal = text.map(phpQuote)
+                    ?? (try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed)).map({ String(decoding: $0, as: UTF8.self) })
+            else { continue }
+            let line = "define( '\(name)', \(literal) );"
+            if name == "WP_DEBUG" { config = config.replacingOccurrences(of: "define( 'WP_DEBUG', false );", with: line) } else { lines.append(line) }
+        }
+        guard !lines.isEmpty, let end = config.range(of: "if ( ! defined( 'ABSPATH' ) )") else { return config }
+        return config.replacingCharacters(in: end.lowerBound..<end.lowerBound,
+                                          with: "// Definições do site de origem.\n" + lines.joined(separator: "\n") + "\n\n")
     }
 
     /// Ambiente local (a entrada automática precisa dele) e sem atualizações em segundo plano, como nos sites criados aqui.

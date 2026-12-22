@@ -275,6 +275,13 @@ enum SelfTest {
               && imported.contains("$table_prefix = 'xy_'") && imported.contains("define( 'AUTOMATIC_UPDATER_DISABLED', true );")
               && imported.contains("define( 'WP_ENVIRONMENT_TYPE', 'local' );") && !imported.contains("'local' );\ndefine('DB_HOST'"),
               "importação ajusta o wp-config e mantém o resto")
+        let carried = SiteStore.addingSettings(
+            ["WP_DEBUG": true, "WP_POST_REVISIONS": 5, "SMTP": "a'b\\c", "DB_NAME": "original", "WP_HOME": "http://x", "MULTISITE": true,
+             "WP_DEBUG_LOG": "/Users/x/debug.log", "WP_CACHE_KEY_SALT": "original", "MAU');x(": "x"], to: SiteStore.wpConfig(for: DatabaseConfig(engine: .sqlite)))
+        check(carried.contains("define( 'WP_DEBUG', true );") && !carried.contains("'WP_DEBUG', false") && carried.contains("define( 'WP_POST_REVISIONS', 5 );")
+              && carried.contains(#"define( 'SMTP', 'a\'b\\c' );"#) && carried.contains("'WP_CACHE_KEY_SALT'") && !carried.contains("'original'")
+              && !["WP_HOME", "MULTISITE", "WP_DEBUG_LOG", "MAU"].contains(where: carried.contains),
+              "cópia leva as definições próprias, sem as que a prendiam ao original")
         check(!SiteStore.settingDatabase(DatabaseConfig(engine: .mysql, name: "novo"), in: "define('DB_PASSWORD', 'a\\'b\"c');").contains("b\"c"),
               "importação troca também palavras-passe com aspas")
         check(SiteStore.phpVersion("8.2.27") == "8.2" && SiteStore.phpVersion("7.4.1") == PHPVersions.bundled,
@@ -645,7 +652,8 @@ enum SelfTest {
 
             let peek = ExportOrigin.peek(part1)
             check(peek.origin == .wpvivid && peek.name == "exemplo.pt", "backup reconhecido como WPvivid (\(peek.name))")
-            let site = try await store.importSite(from: part1, name: "Selftest WPvivid", into: tmp.appendingPathComponent("vivid-importados"))
+            let site = try await store.importSite(from: part1, name: "Selftest WPvivid", into: tmp.appendingPathComponent("vivid-importados"),
+                                                   database: DatabaseConfig(engine: original.database.engine, targetVersion: original.database.targetVersion))
             let plugins = { (dir: String) in Set((try? fm.contentsOfDirectory(atPath: dir + "/plugins")) ?? []) }
             check(!plugins(content).isEmpty && plugins(site.path + "/wp-content") == plugins(content)
                   && fm.fileExists(atPath: site.path + "/wp-content/mu-plugins") && !fm.fileExists(atPath: site.path + "/sql")
@@ -653,6 +661,8 @@ enum SelfTest {
                   "as duas partes entram, cada zip no sítio certo e sem restos do backup")
             let value = try await Runtime.php([Runtime.wpCli.path, "option", "get", "wpc_ida_volta"], cwd: site.folder)
             check(value == "\(site.url.absoluteString)/x", "WPvivid: endereço trocado (\(value))")
+            let revisions = try await Runtime.php([Runtime.wpCli.path, "eval", "echo WP_POST_REVISIONS;"], cwd: site.folder)
+            check(revisions == "7", "WPvivid: definições próprias do wp-config.php mantidas (\(revisions))")
             await store.start(site)
             var status = 0
             for _ in 0..<40 where status != 200 {
@@ -672,6 +682,26 @@ enum SelfTest {
         let label = original.database.engine.title
         print("— Exportar e importar entre WP Centers (\(label))")
         do {
+            // Definições próprias; o WP_HOME prendia a cópia ao endereço do original.
+            let configFile = original.folder.appendingPathComponent("wp-config.php")
+            let before = try String(contentsOf: configFile, encoding: .utf8)
+                .replacingOccurrences(of: "define( 'WP_DEBUG', false );", with: """
+                    $db_password = 'SEGREDO';
+                    define( 'WP_DEBUG', true );
+                    define( 'WP_DEBUG_DISPLAY', false );
+                    define( 'WP_DEBUG_LOG', true );
+                    define( 'WP_POST_REVISIONS', 7 );
+                    define( 'WPC_TEXTO', "l'água" );
+                    define( 'WP_HOME', '\(original.url.absoluteString)' );
+                    """)
+                // Outro prefixo no SQLite: sem SQL no ficheiro, a cópia só o sabe pelo wp-config.
+                .replacingOccurrences(of: "$table_prefix = 'wp_';", with: "$table_prefix = '\(original.database.engine == .sqlite ? "xy_" : "wp_")';")
+            try before.write(to: configFile, atomically: true, encoding: .utf8)
+            if original.database.engine == .sqlite {
+                try await Runtime.php([Runtime.wpCli.path, "core", "install", "--url=\(original.url.absoluteString)", "--title=x", "--skip-email",
+                                       "--admin_user=\(original.adminUser)", "--admin_password=\(original.adminPassword)", "--admin_email=a@localhost.test"],
+                                      cwd: original.folder)
+            }
             try await Runtime.php([Runtime.wpCli.path, "option", "update", "wpc_ida_volta", "\(original.url.absoluteString)/x"], cwd: original.folder)
             let file = try await store.exportForWPCenter(original, to: tmp.appendingPathComponent("exportacoes"))
             let peek = ExportOrigin.peek(file)
@@ -679,6 +709,9 @@ enum SelfTest {
             let entries = Runtime.output("/usr/bin/zipinfo", ["-1", file.path]).split(separator: "\n")
             check(entries.contains("site/wp-login.php") && !entries.contains("site/wp-config.php"),
                   "\(label): o ficheiro não leva o wp-config.php (palavra-passe da base de dados e chaves)")
+            let marker = Runtime.output("/usr/bin/unzip", ["-p", file.path, "wpcenter.json"])
+            check(marker.contains("WPC_TEXTO") && !marker.contains("SEGREDO") && (original.database.password.isEmpty || !marker.contains(original.database.password)),
+                  "\(label): o ficheiro leva as definições próprias sem a palavra-passe da base de dados")
             let copy = try await store.importSite(from: file, name: "\(original.name) Cópia", into: tmp.appendingPathComponent("copias"))
             check(copy.database.engine == original.database.engine && copy.database.targetVersion == original.database.targetVersion
                   && copy.php == original.php, "\(label): mesmo motor, versão e PHP")
@@ -700,6 +733,11 @@ enum SelfTest {
                   && dup.database.engine == original.database.engine && dupValue == "\(dup.url.absoluteString)/x",
                   "\(label): duplicar cria a cópia ao lado do original, com o mesmo motor e endereço novo")
 
+            for site in [copy, dup] {
+                let own = try await Runtime.php([Runtime.wpCli.path, "eval", "echo json_encode([WP_DEBUG, WP_DEBUG_DISPLAY, WP_DEBUG_LOG, WP_POST_REVISIONS, bin2hex(WPC_TEXTO), defined('WP_HOME')]);"], cwd: site.folder)
+                check(own == #"[true,false,true,7,"6c27c3a1677561",false]"#, "\(label): a cópia mantém as definições próprias do wp-config.php (\(own))")
+            }
+            check(try String(contentsOf: configFile, encoding: .utf8) == before, "\(label): o wp-config.php do original não muda")
             let home = try await Runtime.php([Runtime.wpCli.path, "option", "get", "home"], cwd: original.folder)
             let originalValid = await store.credentialsAreValid(original)
             check(home == original.url.absoluteString && originalValid == true, "\(label): o original fica igual depois de exportar e duplicar")
