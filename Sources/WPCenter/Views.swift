@@ -1734,7 +1734,7 @@ private struct SkillsSettings: View {
             } header: {
                 Text("Atualizações")
             } footer: {
-                Text("Vai ao GitHub só quando carregas, e mostra o que muda antes de aplicar. As skills atualizadas ficam na pasta de suporte da app e passam a todos os sites; as que editaste ficam guardadas em .wpcenter/skills-anteriores. O motor do impeccable continua a vir no build.")
+                Text("Ao abrir, no máximo uma vez por dia, a app procura versões novas no GitHub e aplica-as sozinha. Com este botão procuras já e vês o que muda antes de aplicar. As skills atualizadas ficam na pasta de suporte da app e passam a todos os sites; as que editaste ficam guardadas em .wpcenter/skills-anteriores.")
             }
 
             Section {

@@ -133,7 +133,12 @@ final class LiveStore: ObservableObject {
               Self.isSecure(authorize) else {
             throw AppError("Este site não aceita palavras-passe de aplicação. Confirme que tem HTTPS e que nenhum plugin de segurança (p.ex. Wordfence) as desligou.")
         }
-        let home = (index["home"] as? String).flatMap(URL.init(string:)) ?? origin
+        guard Self.isSameSite(authorize, restBase) else {
+            throw AppError("Este site pede a autorização noutro endereço (\(authorize.host(percentEncoded: false) ?? "?")). Se também é seu, ligue-o por esse endereço.")
+        }
+        // Vem do próprio site: só serve se for o mesmo e em HTTPS, porque é aqui que o WP Admin abre com o código de entrada.
+        let home = (index["home"] as? String).flatMap(URL.init(string:)).flatMap { Self.isSecure($0) && Self.isSameSite($0, restBase) ? $0 : nil }
+            ?? origin
         let nonce = UUID().uuidString
         var components = URLComponents(url: authorize, resolvingAgainstBaseURL: false)!
         components.queryItems = (components.queryItems ?? []) + [
@@ -150,15 +155,13 @@ final class LiveStore: ObservableObject {
 
     /// wpcenter://ligar?pedido=…&site_url=…&user_login=…&password=… (ou success=false), enviado pelo WordPress.
     func handle(_ url: URL) {
-        guard url.scheme == "wpcenter", url.host() == "ligar" else { return }
-        // O WordPress usa o urlencode do PHP: espaço vira "+" (p.ex. "Miguel+Carneiro"), que o URLComponents não descodifica.
-        let pairs = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQueryItems?.map {
-            ($0.name, ($0.value ?? "").replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? "")
-        }
-        let query = Dictionary(pairs ?? [], uniquingKeysWith: { a, _ in a })
-        guard let request = pending, query["pedido"] == request.nonce else { return }
-        guard query["success"] != "false", let user = query["user_login"], let password = query["password"], !password.isEmpty else {
-            pending?.failure = L("A ligação não foi aprovada no navegador.")
+        guard let request = pending else { return }
+        let user, password: String
+        do {
+            guard let approved = try Self.credentials(in: url, nonce: request.nonce, restBase: request.restBase) else { return }
+            (user, password) = approved
+        } catch {
+            pending?.failure = error.localizedDescription
             return
         }
         let site = LiveSite(name: request.name, url: request.home, restBase: request.restBase, user: user, password: password)
@@ -181,6 +184,27 @@ final class LiveStore: ObservableObject {
                 pending?.failure = (error as? LiveProblem)?.text ?? error.localizedDescription
             }
         }
+    }
+
+    /// O utilizador e a palavra-passe de aplicação que o WordPress devolveu. Nil se o link não for a resposta a este pedido.
+    static func credentials(in url: URL, nonce: String, restBase: String) throws -> (String, String)? {
+        guard url.scheme == "wpcenter", url.host() == "ligar" else { return nil }
+        // O WordPress usa o urlencode do PHP: espaço vira "+" (p.ex. "Miguel+Carneiro"), que o URLComponents não descodifica.
+        let pairs = (URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQueryItems ?? []).map {
+            ($0.name, ($0.value ?? "").replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? "")
+        }
+        let query = Dictionary(pairs, uniquingKeysWith: { a, _ in a })
+        guard query["pedido"] == nonce else { return nil }
+        guard query["success"] != "false", let user = query["user_login"], let password = query["password"], !password.isEmpty else {
+            throw AppError("A ligação não foi aprovada no navegador.")
+        }
+        // Quem aprova é o site onde a página abriu, e a página pode ter sido desviada para outro: sem isto a palavra-passe
+        // de aplicação desse outro site era enviada ao site que estamos a ligar. O WordPress acrescenta os valores dele no fim:
+        // um campo repetido foi posto antes por quem desviou a página, para se fazer passar pelo site certo.
+        guard query.count == pairs.count, let approved = query["site_url"].flatMap(URL.init(string:)), isSameSite(approved, restBase) else {
+            throw AppError("A autorização veio de outro site e foi recusada. Revogue a palavra-passe de aplicação \"WP Center\" no perfil do site onde a aprovou.")
+        }
+        return (user, password)
     }
 
     /// Esquece o site neste Mac. A palavra-passe de aplicação continua no site até ser revogada no perfil.
@@ -347,6 +371,18 @@ final class LiveStore: ObservableObject {
     /// HTTPS, ou http só para sites neste Mac (para experimentar com um site local da WP Center).
     static func isSecure(_ url: URL) -> Bool {
         url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1"].contains(url.host() ?? ""))
+    }
+
+    /// O mesmo servidor: igual com ou sem "www." e em http ou https (há sites em HTTPS com o siteurl ainda em http), mas não noutra porta.
+    static func isSameSite(_ url: URL, _ restBase: String) -> Bool {
+        func key(_ url: URL?) -> String? {
+            // percentEncoded: false dá o nome em punycode, como o servidor o devolve; o outro modo não reconhecia domínios com acentos.
+            guard let url, let host = url.host(percentEncoded: false)?.lowercased(), !host.isEmpty else { return nil }
+            let port = url.port.flatMap { [80, 443].contains($0) ? nil : ":\($0)" } ?? ""
+            return (host.hasPrefix("www.") ? String(host.dropFirst(4)) : host) + port
+        }
+        guard let a = key(url), let b = key(URL(string: restBase)) else { return false }
+        return a == b
     }
 
     /// O índice da API: primeiro em /wp-json, depois em ?rest_route= (sites sem ligações permanentes). Segue redireções (www, https).

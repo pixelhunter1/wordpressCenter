@@ -7,7 +7,7 @@
 <p align="center">
   <strong>Local WordPress sites on your Mac, built to migrate cleanly to cPanel.</strong><br>
   A native macOS app with no accounts, no cloud and no telemetry. It only talks to <code>localhost</code>,
-  unless you share a site or connect your live sites.
+  unless you share a site or connect your live sites, plus a daily check for new AI-agent skills on GitHub.
 </p>
 
 <p align="center">
@@ -204,8 +204,9 @@ caught locally instead of being sent. If another Mailpit is already using port 1
 </p>
 
 > [!IMPORTANT]
-> This is the only feature that reaches the internet, and only when you start it. Automatic sign-in is refused
-> for every request that comes through the tunnel.
+> The link is public: anyone who has it can open the site while it is shared. WP Center refuses the SQLite database, the
+> WPvivid backup folders, `.log`, `.sql` and `.bak` files, dotfiles and the `.md` notes in the site's root folder. Any other
+> file you put in the site folder can be opened. Automatic sign-in is refused for every request that comes through the tunnel.
 
 ### 6. Export to cPanel
 
@@ -245,7 +246,9 @@ and another WP Center are imported the same way (`wpc import <file>` from Termin
 
 To move a site to WP Center on another Mac, use **For another WP Center** in the site's **Export** card
 (or `wpc export --wpcenter`). It writes one `.zip` with the files, the database, the PHP version and the database
-engine; import it there with **File → Import Site…**. Passwords are not included.
+engine; import it there with **File → Import Site…**. `wp-config.php`, with the database password and
+security keys, is left out and a new one is created on import. The file still holds the whole site and its database, so
+treat it as private.
 
 ### 8. Manage your live sites
 
@@ -362,8 +365,9 @@ running after the command exits, and the app and `wpc` can stop each other's ser
 
 ## Privacy and security
 
-- **No external services.** No accounts, analytics, crash reporting or update checks. The only outbound connections
-  are a share link, while it is open, and the live sites you connect yourself.
+- **No external services.** No accounts, analytics, crash reporting or app update checks. The only outbound connections
+  are a share link, while it is open, the live sites you connect yourself, and the skills update: when the app opens, at
+  most once a day, it downloads new versions of the AI-agent skills from GitHub and applies them.
 - **Automatic sign-in** uses a one-time token stored only as a SHA-256 hash. It is valid for 60 seconds and accepted
   only in the `local` environment, only from loopback and never through a share tunnel.
 - **Live sites** are reached over HTTPS only, with a WordPress application password that you approve in the browser and

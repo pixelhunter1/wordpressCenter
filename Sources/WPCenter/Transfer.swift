@@ -72,10 +72,12 @@ extension SiteStore {
 
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         // A pasta do site entra como `site/` sem a copiar; os backups do WPvivid já exportados ficam de fora (podem ser enormes).
+        // O wp-config.php também: tem a palavra-passe da base de dados e as chaves de segurança, e a importação cria um novo.
+        // Só a pasta inteira muda de nome: com `^pasta`, um site na pasta "wp" transformava o wpcenter.json em sitecenter.json.
         let pattern = NSRegularExpression.escapedPattern(for: folderName)
         let (status, out) = try await Runtime.exec(URL(fileURLWithPath: "/usr/bin/tar"), [
-            "-a", "-cf", file.path, "--exclude", "\(folderName)/wp-content/wpvividbackups",
-            "-s", ",^\(pattern),site,", "-C", site.folder.deletingLastPathComponent().path, folderName,
+            "-a", "-cf", file.path, "--exclude", "\(folderName)/wp-content/wpvividbackups", "--exclude", "^\(folderName)/wp-config.php",
+            "-s", ",^\(pattern)\\(/.*\\)*$,site\\1,", "-C", site.folder.deletingLastPathComponent().path, folderName,
             "-C", scratch.path,
         ] + extras)
         guard status == 0 else {
@@ -160,10 +162,13 @@ extension SiteStore {
                 let dropIn = folder.appendingPathComponent("wp-content/db.php")
                 if (try? String(contentsOf: dropIn, encoding: .utf8))?.contains("SQLite") == true { try? fm.removeItem(at: dropIn) }
                 try await prepareDatabase(&db)
-                try await Self.load(content.sql, into: db)
                 config = Self.settingDatabase(db, in: config)
             }
             try Self.addingLocalDefaults(to: config).write(to: configURL, atomically: true, encoding: .utf8)
+            if db.engine.needsServer {
+                try await Self.confirmDatabase(db, in: folder)
+                try await Self.load(content.sql, into: db)
+            }
 
             // Passos da importação com o PHP incluído e sem plugins: a versão do site pode ainda não estar instalada.
             var site = Site(name: name, path: folder.path, port: nextFreePort(), adminPassword: "",
@@ -350,15 +355,34 @@ extension SiteStore {
         }
     }
 
+    /// `define( 'CHAVE', 'valor' )` com o valor escrito diretamente, também quando tem aspas dentro.
+    private static func defineRegex(_ key: String) -> Regex<AnyRegexOutput> {
+        try! Regex(#"define\(\s*['"]\#(key)['"]\s*,\s*(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\s*\)"#)
+    }
+
+    private static func hostAndPort(_ db: DatabaseConfig) -> String { db.port == 3306 ? db.host : "\(db.host):\(db.port)" }
+
     /// Troca só as quatro constantes da ligação; o resto do wp-config (prefixo das tabelas, constantes dos plugins) fica.
     static func settingDatabase(_ db: DatabaseConfig, in config: String) -> String {
-        let host = db.port == 3306 ? db.host : "\(db.host):\(db.port)"
         var config = config
-        for (key, value) in [("DB_NAME", db.name), ("DB_USER", db.user), ("DB_PASSWORD", db.password), ("DB_HOST", host)] {
-            let pattern = try! Regex("define\\(\\s*['\"]\(key)['\"]\\s*,\\s*['\"][^'\"]*['\"]\\s*\\)")
-            config = config.replacing(pattern, with: "define( '\(key)', \(phpQuote(value)) )")
+        for (key, value) in [("DB_NAME", db.name), ("DB_USER", db.user), ("DB_PASSWORD", db.password), ("DB_HOST", hostAndPort(db))] {
+            config = config.replacing(defineRegex(key), with: "define( '\(key)', \(phpQuote(value)) )")
         }
         return config
+    }
+
+    /// O wp-config do export pode calcular a ligação (getenv, um ficheiro incluído) em vez de a escrever, e então não a trocámos.
+    /// Lê os valores que valem mesmo, sem carregar o WordPress, e para se não forem os da cópia: os passos seguintes trocam
+    /// endereços e a palavra-passe do administrador, e fariam-no na base de dados do site original.
+    private static func confirmDatabase(_ db: DatabaseConfig, in folder: URL) async throws {
+        let (_, out) = try await Runtime.phpStatus([Runtime.wpCli.path, "config", "list", "DB_NAME", "DB_HOST", "--strict", "--format=json"], cwd: folder)
+        let json = out.split(separator: "\n").last { $0.hasPrefix("[{") }
+        guard json != nil || out.contains("No matching entries") else { throw AppError(verbatim: out) }
+        let list = json.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [[String: Any]] } ?? []
+        func value(_ key: String) -> String? { list.first { $0["name"] as? String == key }?["value"] as? String }
+        guard value("DB_NAME") == db.name, value("DB_HOST") == hostAndPort(db) else {
+            throw AppError("A importação parou para proteger a base de dados original: o wp-config.php deste site vai buscar a ligação a outro lado. Escreva DB_NAME, DB_USER, DB_PASSWORD e DB_HOST diretamente no wp-config.php do site de origem e exporte de novo.")
+        }
     }
 
     /// Ambiente local (a entrada automática precisa dele) e sem atualizações em segundo plano, como nos sites criados aqui.

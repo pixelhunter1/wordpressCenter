@@ -127,6 +127,19 @@ enum SelfTest {
         check(origin("loja.pt/wp-admin/") == "https://loja.pt" && origin(" https://x.pt/blog/wp-login.php ") == "https://x.pt/blog"
               && origin("http://loja.pt") == nil && origin("http://localhost:8080") == "http://localhost:8080",
               "endereço de site live → raiz em https")
+        // Ligar um site live: a palavra-passe só se aceita do site que se está a ligar, nunca de outro para onde a página foi desviada.
+        let approval = { (query: String) in
+            try? LiveStore.credentials(in: URL(string: "wpcenter://ligar?pedido=N1&\(query)&user_login=Ana+Reis&password=ab%20cd")!,
+                                       nonce: "N1", restBase: "https://www.loja.pt/wp-json")
+        }
+        let good = approval("site_url=http%3A%2F%2Floja.pt%2Fwp")
+        check(good?.0 == "Ana Reis" && good?.1 == "ab cd" && approval("site_url=https%3A%2F%2Foutra.pt") == nil
+              && approval("site_url=https%3A%2F%2Floja.pt&site_url=https%3A%2F%2Foutra.pt") == nil
+              && approval("site_url=https%3A%2F%2Floja.pt.outra.pt") == nil && approval("x=1") == nil,
+              "autorização de site live só do próprio site")
+        check(LiveStore.isSameSite(URL(string: "https://ação.pt/wp-admin/")!, "https://xn--ao-siap.pt/?rest_route=")
+              && !LiveStore.isSameSite(URL(string: "http://localhost:8901")!, "http://localhost:8902/wp-json"),
+              "sites live comparados por domínio (também com acentos) e porta")
         // Sites guardados antes da escolha de PHP (sem phpVersion) usam o PHP incluído na app.
         let legacy = Site(name: "x", path: "/tmp/x", port: 1, adminPassword: "p", wpVersion: "7", database: DatabaseConfig())
         var legacyJSON = try! JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as! [String: Any]
@@ -262,6 +275,8 @@ enum SelfTest {
               && imported.contains("$table_prefix = 'xy_'") && imported.contains("define( 'AUTOMATIC_UPDATER_DISABLED', true );")
               && imported.contains("define( 'WP_ENVIRONMENT_TYPE', 'local' );") && !imported.contains("'local' );\ndefine('DB_HOST'"),
               "importação ajusta o wp-config e mantém o resto")
+        check(!SiteStore.settingDatabase(DatabaseConfig(engine: .mysql, name: "novo"), in: "define('DB_PASSWORD', 'a\\'b\"c');").contains("b\"c"),
+              "importação troca também palavras-passe com aspas")
         check(SiteStore.phpVersion("8.2.27") == "8.2" && SiteStore.phpVersion("7.4.1") == PHPVersions.bundled,
               "versão de PHP do site de origem")
 
@@ -309,7 +324,8 @@ enum SelfTest {
         await importRoundTrip(store, in: tmp, check)
         // SQLite: a exportação da WP Center leva a base de dados dentro do site e mantém o motor.
         do {
-            let sqlite = try await store.create(name: "Selftest SQLite Origem", in: tmp, adminUser: "origem", adminPassword: "Origem-pw1",
+            // A pasta "wp" também é o início de "wpcenter.json", que a exportação não pode mudar de nome.
+            let sqlite = try await store.create(name: "WP", in: tmp, adminUser: "origem", adminPassword: "Origem-pw1",
                                                 database: DatabaseConfig(engine: .sqlite, targetVersion: ""))
             await wpcenterRoundTrip(store, sqlite, in: tmp, check)
         } catch {
@@ -446,6 +462,18 @@ enum SelfTest {
                   "pelo link fixo num domínio próprio o site usa esse endereço, só com o cabeçalho da Cloudflare")
             check(SiteStore.shareHost(for: "Olá Mundo!", domain: "exemplo.pt") == "ola-mundo-wp.exemplo.pt", "endereço fixo de partilha")
 
+            // O link de partilha não pode dar a base de dados, registos, notas dos agentes nem os sites das pastas ao lado.
+            try "x".write(to: site.folder.appendingPathComponent("wp-content/debug.log"), atomically: true, encoding: .utf8)
+            let code = { (path: String) in
+                Runtime.output("/usr/bin/curl", ["-s", "--path-as-is", "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:\(site.port)\(path)"])
+            }
+            let secret = ["/WPCENTER.md", "/.claude/skills/wp-center/SKILL.md", "/wp-content/debug.log", "/WP-CONTENT/Debug.LOG", "//wp-content/debug.log",
+                          "/..%2f\(site.folder.lastPathComponent)%2fwp-login.php"]
+                + (config.engine == .sqlite ? ["/wp-content/database/.ht.sqlite", "/wp-content/databa%C5%BFe/.ht.sqlite"] : [])
+            let leaked = secret.filter { code($0) != "403" }
+            let missing = ["/license.txt", "/wp-includes/css/dashicons.min.css", "/wp-login.php", "/wp-json/"].filter { code($0) != "200" }
+            check(leaked.isEmpty && missing.isEmpty, "ficheiros internos recusados e o resto servido \(leaked + missing)")
+
             // Entrada automática: o código entra uma vez; reutilizado, é recusado.
             let loginURL = try await store.adminLoginURL(site)
             let viaShare = Runtime.output("/usr/bin/curl", ["-s", "-o", "/dev/null", "-w", "%{redirect_url}",
@@ -478,9 +506,41 @@ enum SelfTest {
             check(!isListening(port: site.port), "parar termina o servidor e os workers")
             // Os pedidos HTTP acima deixam ligações em TIME_WAIT: o site tem de aparecer parado na mesma.
             check(!store.isRunning(site) && !other.isRunning(site), "site aparece parado logo após parar")
+            if config.engine == .sqlite, php == PHPVersions.bundled { await shareTunnels(store, site, in: tmp, check) }
         } catch {
             check(false, "criar site: \(error.localizedDescription)")
         }
+    }
+
+    /// Partilha com um cloudflared a fingir (nada sai do Mac), sem e com domínio próprio: cancelar a meio, criar outra vez e
+    /// carregar duas vezes deixam um só túnel, e nenhum depois de terminar.
+    private static func shareTunnels(_ store: SiteStore, _ site: Site, in tmp: URL, _ check: (Bool, String) -> Void) async {
+        let fake = tmp.appendingPathComponent("cloudflared"), pids = tmp.appendingPathComponent("cloudflared.pids")
+        try? "#!/bin/sh\ncase \"$*\" in *create*|*route*) sleep 0.5; exit 0;; esac\necho $$ >> '\(pids.path)'\nexec sleep 60\n"
+            .write(to: fake, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        let open = {
+            ((try? String(contentsOf: pids, encoding: .utf8)) ?? "").split(separator: "\n").compactMap { pid_t($0) }.filter { kill($0, 0) == 0 }.count
+        }
+        let defaults = UserDefaults.standard, arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain) }
+        for domain in ["", "exemplo.pt"] {
+            // Só neste processo: a preferência gravada do utilizador não muda.
+            defaults.setVolatileDomain(arguments.merging([Prefs.shareDomainKey: domain]) { $1 }, forName: UserDefaults.argumentDomain)
+            async let cancelled: Void = store.share(site, using: fake, cert: fake)
+            try? await Task.sleep(for: .milliseconds(200))
+            store.stopSharing(site)
+            async let again: Void = store.share(site, using: fake, cert: fake)
+            async let twice: Void = store.share(site, using: fake, cert: fake)
+            try? await Task.sleep(for: .seconds(2))
+            let during = open()
+            store.stopSharing(site)
+            _ = await (cancelled, again, twice)
+            try? await Task.sleep(for: .milliseconds(300))
+            check(during == 1 && open() == 0 && store.shares.isEmpty,
+                  "partilha\(domain.isEmpty ? "" : " com domínio próprio"): um só túnel, e nenhum depois de terminar (\(during), \(open()))")
+        }
+        store.stop(site)
     }
 
     /// Um export no formato do Studio (wp-content, wp-config.php, sql/, meta.json), feito a partir de um site MySQL/MariaDB:
@@ -528,6 +588,21 @@ enum SelfTest {
             let valid = await store.credentialsAreValid(site)
             check(valid == true, "credenciais do site importado são válidas")
             store.stop(site)
+
+            // Um wp-config que calcula a ligação em vez de a escrever ficava ligado à base de dados original.
+            let before = try await Runtime.php([Runtime.wpCli.path, "option", "get", "home"], cwd: original.folder)
+            let computed = try String(contentsOf: export.appendingPathComponent("wp-config.php"), encoding: .utf8)
+                .replacing(#/define\( 'DB_(\w+)', ('[^']*') \)/#) { "define( 'DB_\($0.1)', trim( \($0.2) ) )" }
+            try computed.write(to: export.appendingPathComponent("wp-config.php"), atomically: true, encoding: .utf8)
+            let risky = tmp.appendingPathComponent("calculado.zip")
+            _ = try await Runtime.exec(URL(fileURLWithPath: "/usr/bin/tar"),
+                                       ["-a", "-cf", risky.path, "-C", export.path, "wp-content", "wp-config.php", "sql", "meta.json"])
+            let refused = (try? await store.importSite(from: risky, name: "Calculado", into: tmp.appendingPathComponent("importados"), database: config)) == nil
+            let after = try await Runtime.php([Runtime.wpCli.path, "option", "get", "home"], cwd: original.folder)
+            let originalValid = await store.credentialsAreValid(original)
+            check(computed.contains("trim( '\(original.database.name)' )") && refused && before == after && originalValid == true
+                  && !FileManager.default.fileExists(atPath: tmp.appendingPathComponent("importados/calculado").path),
+                  "importação que tocaria na base de dados original é recusada, e o original fica igual")
 
             await wpcenterRoundTrip(store, original, in: tmp, check)
             await wpvividImport(store, original, in: tmp, check)
@@ -601,6 +676,9 @@ enum SelfTest {
             let file = try await store.exportForWPCenter(original, to: tmp.appendingPathComponent("exportacoes"))
             let peek = ExportOrigin.peek(file)
             check(peek.origin == .wpcenter && peek.name == original.name, "\(label): ficheiro reconhecido como WP Center (\(peek.name))")
+            let entries = Runtime.output("/usr/bin/zipinfo", ["-1", file.path]).split(separator: "\n")
+            check(entries.contains("site/wp-login.php") && !entries.contains("site/wp-config.php"),
+                  "\(label): o ficheiro não leva o wp-config.php (palavra-passe da base de dados e chaves)")
             let copy = try await store.importSite(from: file, name: "\(original.name) Cópia", into: tmp.appendingPathComponent("copias"))
             check(copy.database.engine == original.database.engine && copy.database.targetVersion == original.database.targetVersion
                   && copy.php == original.php, "\(label): mesmo motor, versão e PHP")
@@ -621,6 +699,10 @@ enum SelfTest {
             check(dup.folder.deletingLastPathComponent().standardizedFileURL == original.folder.deletingLastPathComponent().standardizedFileURL
                   && dup.database.engine == original.database.engine && dupValue == "\(dup.url.absoluteString)/x",
                   "\(label): duplicar cria a cópia ao lado do original, com o mesmo motor e endereço novo")
+
+            let home = try await Runtime.php([Runtime.wpCli.path, "option", "get", "home"], cwd: original.folder)
+            let originalValid = await store.credentialsAreValid(original)
+            check(home == original.url.absoluteString && originalValid == true, "\(label): o original fica igual depois de exportar e duplicar")
         } catch {
             check(false, "\(label): exportar/importar entre WP Centers: \(error.localizedDescription)")
         }

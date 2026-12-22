@@ -775,7 +775,9 @@ final class SiteStore: ObservableObject {
 
     /// Link público de um site. `url` fica nil enquanto o link ainda não existe no DNS.
     struct SiteShare {
-        /// nil enquanto o túnel com nome ainda está a ser criado na Cloudflare.
+        /// Distingue esta tentativa de outra feita depois de cancelar: cada uma só mexe no seu túnel.
+        let id = UUID()
+        /// nil enquanto o site arranca ou o túnel com nome ainda está a ser criado na Cloudflare.
         var process: Process?
         var url: URL?
     }
@@ -805,10 +807,15 @@ final class SiteStore: ObservableObject {
     /// É a única ligação para fora do Mac, e só a pedido: sem conta, termina com stopSharing, ao parar o site ou ao sair.
     /// Com um domínio nas Preferências o link é fixo (túnel com nome): o túnel e o registo DNS ficam na Cloudflare
     /// entre partilhas, por isso o endereço é sempre o mesmo e sobrevive à suspensão do Mac.
-    func share(_ site: Site) async {
+    func share(_ site: Site, using cloudflared: URL = Runtime.cloudflared, cert: URL = SiteStore.cloudflareCert) async {
         guard shares[site.id] == nil else { return }
+        // Reservada antes do primeiro await: um segundo clique abria outro túnel, que ficava público depois de terminar a partilha.
+        let attempt = SiteShare()
+        shares[site.id] = attempt
+        var isCurrent: Bool { shares[site.id]?.id == attempt.id } // falso se foi terminada, mesmo que já haja outra
         if !isRunning(site) { await start(site) }
-        guard isRunning(site) else { return }
+        guard isCurrent else { return }
+        guard isRunning(site) else { return stopSharing(site) }
         do {
             try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
             let logURL = logs.appendingPathComponent("\(site.id)-partilha.log")
@@ -819,23 +826,22 @@ final class SiteStore: ObservableObject {
             var fixed: URL?
             let domain = Prefs.shareDomain
             if !domain.isEmpty {
-                guard FileManager.default.fileExists(atPath: Self.cloudflareCert.path) else {
+                guard FileManager.default.fileExists(atPath: cert.path) else {
                     throw AppError("Autorize primeiro o domínio em Definições → Avançado.")
                 }
-                shares[site.id] = SiteShare()
                 let tunnel = Self.tunnelName(site.id), host = Self.shareHost(for: site.name, domain: domain)
-                let (created, createOutput) = try await Runtime.exec(Runtime.cloudflared, ["tunnel", "create", tunnel])
+                let (created, createOutput) = try await Runtime.exec(cloudflared, ["tunnel", "create", tunnel])
                 guard created == 0 || createOutput.contains("already exists") else { throw AppError(verbatim: createOutput) }
                 // Sem --overwrite-dns: um registo que já exista com outro destino dá erro, nunca é substituído.
-                let (routed, routeOutput) = try await Runtime.exec(Runtime.cloudflared, ["tunnel", "route", "dns", tunnel, host])
+                let (routed, routeOutput) = try await Runtime.exec(cloudflared, ["tunnel", "route", "dns", tunnel, host])
                 guard routed == 0 else { throw AppError(verbatim: routeOutput) }
-                guard shares[site.id] != nil else { return } // cancelada enquanto preparava
+                guard isCurrent else { return } // cancelada enquanto preparava
                 arguments = ["tunnel", "--no-autoupdate", "run", "--url", "http://127.0.0.1:\(site.port)", tunnel]
                 fixed = URL(string: "https://\(host)")
             }
 
             let p = Process()
-            p.executableURL = Runtime.cloudflared
+            p.executableURL = cloudflared
             p.arguments = arguments
             p.standardOutput = log
             p.standardError = log
@@ -849,16 +855,16 @@ final class SiteStore: ObservableObject {
                 }
             }
             try p.run()
-            shares[id] = SiteShare(process: p)
+            shares[id]?.process = p
 
             var url: URL?
-            for _ in 0..<120 where url == nil && shares[id]?.process === p { // até 30 s
+            for _ in 0..<120 where url == nil && isCurrent { // até 30 s
                 try? await Task.sleep(for: .milliseconds(250))
                 let text = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
                 url = fixed.map { text.contains("Registered tunnel connection") ? $0 : nil }
                     ?? text.firstMatch(of: #/https://[a-z0-9-]+\.trycloudflare\.com/#).flatMap { URL(string: String($0.output)) }
             }
-            guard shares[id]?.process === p else { return } // terminada enquanto abria
+            guard isCurrent else { return } // terminada enquanto abria
             guard let url, let host = url.host else {
                 stopSharing(site)
                 errorMessage = L("Não foi possível criar o link de partilha. Confirme a ligação à internet. Registo: \(logURL.path)")
@@ -866,15 +872,16 @@ final class SiteStore: ObservableObject {
             }
             // Perguntar ao DNS do sistema antes de o nome existir deixa a resposta "não existe" em cache uns minutos
             // (o "Abrir" falhava): espera que o DNS público da Cloudflare já o conheça.
-            for _ in 0..<30 where shares[id]?.process === p {
+            for _ in 0..<30 where isCurrent {
                 if await Self.resolvesPublicly(host) { break }
                 try? await Task.sleep(for: .seconds(1))
             }
-            guard shares[id]?.process === p else { return }
+            guard isCurrent else { return }
             shares[id]?.url = url
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(url.absoluteString, forType: .string)
         } catch {
+            guard isCurrent else { return } // cancelada: o erro já não interessa, e pode haver outra partilha a abrir
             stopSharing(site)
             errorMessage = L("Não foi possível partilhar \(site.name): \(error.localizedDescription)")
         }
