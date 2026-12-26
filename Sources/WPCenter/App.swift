@@ -39,6 +39,7 @@ struct WPCenterApp: App {
             CommandGroup(replacing: .newItem) {
                 MainWindowButton(title: "Novo site…", request: .newSite).keyboardShortcut("n")
                 MainWindowButton(title: "Importar site…", request: .importSites)
+                MainWindowButton(title: "Restaurar de um backup…", request: .restoreBackup)
                 Divider()
                 MainWindowButton(title: "Ligar site live…", request: .connectLive)
             }
@@ -99,10 +100,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task { @MainActor in await SiteStore.shared.applyLaunchBehavior() }
         Task { @MainActor in await SkillUpdater.shared.updateInBackground() }
+        Task { @MainActor in await BackupCenter.shared.runDaily() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        MainActor.assumeIsolated { SiteStore.shared.prepareToQuit() }
+        MainActor.assumeIsolated {
+            BackupCenter.shared.abort()
+            SiteStore.shared.prepareToQuit()
+        }
     }
 }
 
@@ -329,6 +334,7 @@ enum SelfTest {
         }
         for config in configs { await siteRoundTrip(store, in: tmp, config, check) }
         await importRoundTrip(store, in: tmp, check)
+        await backupRoundTrip(store, in: tmp, check)
         // SQLite: a exportação da WP Center leva a base de dados dentro do site e mantém o motor.
         do {
             // A pasta "wp" também é o início de "wpcenter.json", que a exportação não pode mudar de nome.
@@ -344,7 +350,10 @@ enum SelfTest {
         }
 
         print(failures == 0 ? "\nTudo OK" : "\n\(failures) falha(s)")
+        // Espera que os servidores fechem antes de a pasta deles ser apagada: o MySQL ficava preso a encher o disco.
+        let servers = Array(store.databaseServers.values)
         store.stopAll()
+        servers.forEach { $0.waitUntilExit() }
         return failures == 0
     }
 
@@ -743,6 +752,147 @@ enum SelfTest {
             check(home == original.url.absoluteString && originalValid == true, "\(label): o original fica igual depois de exportar e duplicar")
         } catch {
             check(false, "\(label): exportar/importar entre WP Centers: \(error.localizedDescription)")
+        }
+    }
+
+    /// Backup completo e restauro "noutro Mac": outra pasta de estado, sem a pasta de origem dos sites.
+    private static func backupRoundTrip(_ store: SiteStore, in tmp: URL, _ check: (Bool, String) -> Void) async {
+        print("— Backup completo e restauro")
+        let fm = FileManager.default
+        typealias Name = BackupCenter.Name
+        let key = BackupCenter.newKey(), day = Date(timeIntervalSince1970: 1_790_000_000)
+        func name(_ days: Double, key: String = key, complete: Bool = true) -> Name { Name(date: day.addingTimeInterval(days * 86400), key: key, complete: complete) }
+        check(Name(file: name(0).file) == name(0) && Name(file: name(0, complete: false).file) == name(0, complete: false)
+              && Name(file: "WP Center.sparseimage") == nil && Name(file: name(0).file + " cópia") == nil, "nomes dos backups reconhecidos")
+        let all = [name(-1), name(-2, complete: false), name(-3, key: "outra"), name(1)]
+        check(BackupCenter.replaced(by: name(0), in: all) == [name(-1), name(-2, complete: false)]
+              && BackupCenter.replaced(by: name(0, complete: false), in: all) == [name(-2, complete: false)],
+              "a cópia nova só substitui as anteriores da mesma chave; uma incompleta nunca apaga uma boa")
+        func copy(_ name: Name, _ uploaded: Bool?) -> BackupCenter.Copy { .init(url: tmp.appendingPathComponent(name.file), name: name, bytes: 1, uploaded: uploaded) }
+        func disposable(_ uploaded: Bool?, needsUpload: Bool) -> [Name] {
+            BackupCenter.disposable([copy(name(0), uploaded), copy(name(-1), true), copy(name(-2), true), copy(name(-1, key: "outra"), true)],
+                                    keyID: name(0).keyID, needsUpload: needsUpload).map(\.name)
+        }
+        check(disposable(false, needsUpload: true) == [name(-2)] && disposable(nil, needsUpload: true) == [name(-2)]
+              && disposable(true, needsUpload: true) == [name(-1), name(-2)] && disposable(nil, needsUpload: false) == [name(-1), name(-2)],
+              "no iCloud a cópia anterior só se apaga depois de a nova estar enviada")
+        let now = Date()
+        check(BackupCenter.isDue(last: nil, attempt: nil) && BackupCenter.isDue(last: now.addingTimeInterval(-86400), attempt: now.addingTimeInterval(-86400))
+              && !BackupCenter.isDue(last: now.addingTimeInterval(-3600), attempt: nil) && !BackupCenter.isDue(last: nil, attempt: now.addingTimeInterval(-3600)),
+              "backup diário: uma vez por dia, e 4 h de espera depois de falhar")
+        do {
+            let root = tmp.appendingPathComponent("backup"), home = root.appendingPathComponent("Sites"), extra = root.appendingPathComponent("Código")
+            let destination = root.appendingPathComponent("destino")
+            for folder in [home, extra, destination] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+            // As bases de dados são as do servidor do teste: a porta é fixa por versão e não pode haver dois.
+            func storage(_ name: String) throws -> URL {
+                let url = root.appendingPathComponent(name)
+                try fm.createDirectory(at: url, withIntermediateDirectories: true)
+                try? fm.createDirectory(at: store.storage.appendingPathComponent("Databases"), withIntermediateDirectories: true)
+                try fm.createSymbolicLink(at: url.appendingPathComponent("Databases"), withDestinationURL: store.storage.appendingPathComponent("Databases"))
+                return url
+            }
+            let originStorage = try storage("estado-origem"), origin = SiteStore(storage: originStorage)
+            var configs = [DatabaseConfig(engine: .sqlite, targetVersion: "")]
+            for engine in [DatabaseEngine.mariadb, .mysql] {
+                if let config = configsForImport(store).first(where: { $0.engine == engine }) {
+                    try await store.ensureRunning(LocalServer(config))
+                    configs.append(config)
+                }
+            }
+            for config in configs {
+                let site = try await origin.create(name: "Loja \(config.engine.title)", in: home, adminUser: "origem", adminPassword: "Origem-pw1", database: config)
+                try await Runtime.php([Runtime.wpCli.path, "option", "update", "wpc_backup", "\(site.url.absoluteString)/ação"], cwd: site.folder)
+                let config = site.folder.appendingPathComponent("wp-config.php")
+                try String(contentsOf: config, encoding: .utf8).replacingOccurrences(of: "define( 'WP_DEBUG', false );",
+                    with: "define( 'WP_DEBUG', false );\ndefine( 'WP_HOME', '\(site.url.absoluteString)' ); // só meu").write(to: config, atomically: true, encoding: .utf8)
+                try fm.createDirectory(at: site.folder.appendingPathComponent("wp-content/uploads/.oculta"), withIntermediateDirectories: true)
+                try "é".write(to: site.folder.appendingPathComponent("wp-content/uploads/.oculta/ação.txt"), atomically: true, encoding: .utf8)
+            }
+            try fm.createDirectory(at: home.appendingPathComponent("-solta/.git"), withIntermediateDirectories: true)
+            try "projeto".write(to: home.appendingPathComponent("-solta/.git/HEAD"), atomically: true, encoding: .utf8)
+            try fm.createSymbolicLink(atPath: home.appendingPathComponent("-solta/atalho").path, withDestinationPath: ".git/HEAD")
+            try "código".write(to: extra.appendingPathComponent("main.swift"), atomically: true, encoding: .utf8)
+            let live = LiveStore(storage: originStorage)
+            live.addMissing([LiveSite(name: "Cliente", url: URL(string: "https://exemplo.test")!, restBase: "https://exemplo.test/wp-json", user: "ana", password: "abcd efgh")])
+
+            let foreign = destination.appendingPathComponent("fotografias.zip"), other = destination.appendingPathComponent(name(-1, key: "outra").file)
+            let old = destination.appendingPathComponent(name(-1).file)
+            for file in [foreign, other, old] { try Data("x".utf8).write(to: file) }
+            let missing = root.appendingPathComponent("disco desligado")
+            let result = try await BackupCenter(store: origin, live: live).run(to: [destination, missing], key: key, sitesDirectory: home, extraFolders: [extra, missing], date: day)
+            let file = destination.appendingPathComponent(name(0).file)
+            check(result.manifest.problems.isEmpty && result.failures.isEmpty && result.manifest.notes.count == 2 && result.files == [file],
+                  "backup completo, com aviso do que não estava ligado \(result.manifest.problems + result.failures)")
+            let kept = try fm.contentsOfDirectory(atPath: destination.path).count
+            check(!fm.fileExists(atPath: old.path) && fm.fileExists(atPath: foreign.path) && fm.fileExists(atPath: other.path) && kept == 3, "só a cópia anterior desta chave é apagada")
+            check(Runtime.output("/usr/bin/hdiutil", ["isencrypted", file.path]).contains("encrypted: YES")
+                  && !fm.fileExists(atPath: missing.path), "a cópia fica cifrada, e um disco desligado não vira uma pasta no Mac")
+
+            // Um site que já não se lê: a cópia fica marcada e a boa não se perde.
+            let brokenStore = SiteStore(storage: root.appendingPathComponent("estado-partido"))
+            try brokenStore.add(Site(name: "Perdido", path: root.appendingPathComponent("não existe").path, port: 1, adminPassword: "p", wpVersion: "7",
+                                     database: DatabaseConfig(engine: .sqlite)))
+            let broken = try await BackupCenter(store: brokenStore, live: live).run(to: [destination], key: key, sitesDirectory: root.appendingPathComponent("vazia"),
+                                                                                    date: day.addingTimeInterval(86400))
+            check(broken.manifest.problems.count == 1 && broken.files.first?.lastPathComponent == name(1, complete: false).file && fm.fileExists(atPath: file.path),
+                  "backup incompleto fica assinalado e não apaga o último completo")
+
+            // "Outro Mac": os sites, a pasta de código e o estado desapareceram.
+            let lost = root.appendingPathComponent("perdido")
+            try fm.moveItem(at: home, to: lost)
+            try fm.removeItem(at: extra)
+            let targetStorage = try storage("estado-novo"), target = SiteStore(storage: targetStorage), targetLive = LiveStore(storage: targetStorage)
+            let center = BackupCenter(store: target, live: targetLive), newHome = root.appendingPathComponent("Sites novos")
+            check((try? await center.open(file, key: "errada")) == nil, "sem a chave certa o backup não abre")
+            let opened = try await center.open(file, key: " \(key.uppercased())\n")
+            check(opened.manifest.sites.map(\.id) == origin.sites.map(\.id) && BackupCenter.missingServers(for: origin.sites).isEmpty, "o índice traz os sites todos")
+            // A porta do primeiro site fica ocupada: tem de vir com outro endereço.
+            let squatter = Process()
+            squatter.executableURL = Runtime.php
+            squatter.arguments = ["-S", "127.0.0.1:\(origin.sites[0].port)", "-t", destination.path]
+            squatter.standardOutput = FileHandle.nullDevice
+            squatter.standardError = FileHandle.nullDevice
+            try squatter.run()
+            defer { squatter.terminate() }
+            for _ in 0..<40 where SiteStore.isPortFree(origin.sites[0].port) { try await Task.sleep(for: .milliseconds(100)) }
+            let problems = try await center.restore(opened, sites: Set(origin.sites.map(\.id)), everythingElse: true, sitesDirectory: newHome)
+            check(problems.isEmpty && target.sites.count == origin.sites.count, "restauro sem falhas \(problems)")
+            for (index, before) in origin.sites.enumerated() {
+                guard let after = target.sites.first(where: { $0.id == before.id }) else { check(false, "\(before.name): voltou"); continue }
+                check(after.name == before.name && after.adminPassword == before.adminPassword && after.php == before.php
+                      && (index == 0 ? after.port != before.port : after.port == before.port), "\(before.name): mesmo nome, palavra-passe, PHP e porta (se estiver livre)")
+                let source = lost.appendingPathComponent(before.folder.lastPathComponent)
+                let differences = Runtime.output("/usr/bin/diff", ["-rq", "-x", "WPCENTER.md", "-x", "wp-config.php", "-x", "database", source.path, after.path])
+                check(differences.isEmpty, "\(before.name): os ficheiros são iguais \(differences.prefix(300))")
+                let value = try await Runtime.php([Runtime.wpCli.path, "option", "get", "wpc_backup"], cwd: after.folder)
+                let config = try String(contentsOf: after.folder.appendingPathComponent("wp-config.php"), encoding: .utf8)
+                let salt = try String(contentsOf: source.appendingPathComponent("wp-config.php"), encoding: .utf8).split(separator: "\n").first { $0.contains("'AUTH_KEY'") }
+                check(value == "\(after.url.absoluteString)/ação" && config.contains("'\(after.url.absoluteString)' ); // só meu") && salt.map { config.contains($0) } == true,
+                      "\(before.name): conteúdo, definições e chaves do wp-config.php (\(value))")
+                await target.start(after)
+                var status = 0
+                for _ in 0..<40 where status != 200 {
+                    try await Task.sleep(for: .milliseconds(250))
+                    status = ((try? await URLSession.shared.data(from: after.url))?.1 as? HTTPURLResponse)?.statusCode ?? 0
+                }
+                let valid = await target.credentialsAreValid(after)
+                check(status == 200 && valid == true, "\(before.name): responde 200 e entra com a palavra-passe de sempre")
+                target.stop(after)
+            }
+            check(targetLive.sites == live.sites && targetLive.sites.first?.password == "abcd efgh" && LiveStore(storage: targetStorage).sites == live.sites,
+                  "as ligações aos sites live voltam com a palavra-passe")
+            check((try? String(contentsOf: newHome.appendingPathComponent("-solta/atalho"), encoding: .utf8)) == "projeto"
+                  && (try? String(contentsOf: extra.appendingPathComponent("main.swift"), encoding: .utf8)) == "código", "as outras pastas voltam")
+            // Outra vez, com tudo já no sítio: só acrescenta uma cópia ao lado.
+            let first = target.sites[0]
+            let again = try await center.restore(opened, sites: [first.id], everythingElse: true, sitesDirectory: newHome)
+            check(again.isEmpty && target.sites.count == origin.sites.count + 1 && target.sites.last?.folder != first.folder && target.sites.last?.id != first.id
+                  && targetLive.sites.count == 1, "restaurar um site que já existe cria uma cópia ao lado \(again)")
+            await center.close(opened)
+            check(!fm.fileExists(atPath: opened.directory.path), "a imagem é fechada no fim")
+        } catch {
+            check(false, "backup e restauro: \(error.localizedDescription)")
         }
     }
 

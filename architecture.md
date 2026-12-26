@@ -56,6 +56,7 @@ site-helpers ──► site-access, site-status, sharing, transfer
   of them.
 - `php-runtime` sits under everything that runs a child process, and is the only place that names a bundled path
   or a PHP helper script.
+- `backup` builds on `transfer` and `live-sites`; nothing depends on it except the entry points.
 - `transfer` and `site-status` extend `SiteStore` in their own files instead of owning new state.
 - `live-sites` deliberately never calls the local site store — its only shared dependency is `php-runtime`, for
   the bundled plugin zip.
@@ -68,7 +69,8 @@ the map above is the intended boundary rather than the file layout. *Unconfirmed
 1. **localhost only.** No runtime connection leaves the Mac except three things: a share tunnel and a connected live
    site, both started by the user, and the skills update, which runs at launch at most once a day and from the
    Skills button. It fetches skill text from GitHub plus the one binary the impeccable skill pins, accepted only
-   if it matches that skill's own `engine-checksums.txt`. Live sites
+   if it matches that skill's own `engine-checksums.txt`. The backup only writes to folders: with iCloud Drive it is
+   macOS that uploads, and the file is already encrypted (`backup`). Live sites
    are HTTPS-only, with `localhost`/`127.0.0.1` allowed for testing. Auto-sign-in refuses any request carrying
    `CF-Connecting-IP`, so a share link can never mint a session.
 2. **Every process has an owner.** A site server is either a child process of this app or a port bound by the
@@ -76,8 +78,8 @@ the map above is the intended boundary rather than the file layout. *Unconfirmed
    as a whole tree.
 3. **Ports are per site and checked on both families.** Sites listen on `127.0.0.1` only, never `0.0.0.0`, and a
    port is free only when it binds on both `127.0.0.1` and `::1`.
-4. **State is a file the user owns.** `sites.json` and `live-sites.json` are mode `0600` and hold credentials; no
-   password is kept anywhere else.
+4. **State is a file the user owns.** `sites.json`, `live-sites.json` and `backup-key` are mode `0600` and hold credentials; no
+   password is kept anywhere else in the clear (a backup holds them encrypted).
 5. **Secrets never travel in argv.** PHP helpers read their inputs from the environment and answer one
    `WPCENTER_RESULT {json}` line.
 6. **The app configures WordPress**: generated `wp-config.php`, `WP_ENVIRONMENT_TYPE=local`, automatic core

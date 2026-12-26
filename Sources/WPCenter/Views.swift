@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var showNewSite = false
     @State private var showImport = false
     @State private var showCPanel = false
+    @State private var showRestore = false
     @State private var siteToDelete: Site?
     @State private var siteToRename: Site?
     @State private var siteToDuplicate: Site?
@@ -96,6 +97,7 @@ struct ContentView: View {
                 } actions: {
                     Button("Novo site") { showNewSite = true }.buttonStyle(.borderedProminent).controlSize(.large)
                     Button("Importar site…") { showImport = true }.buttonStyle(.link)
+                    if store.sites.isEmpty { Button("Restaurar de um backup…") { showRestore = true }.buttonStyle(.link) }
                 }
             }
         }
@@ -124,6 +126,7 @@ struct ContentView: View {
             ImportSitesView { selection = .site($0.id) }
         }
         .sheet(isPresented: $showCPanel) { CPanelView() }
+        .sheet(isPresented: $showRestore) { RestoreBackupView() }
         .sheet(item: $siteToRename) { RenameSiteView(site: $0) }
         .sheet(item: $siteToDuplicate) { DuplicateSiteView(site: $0) { selection = .site($0.id) } }
         .confirmationDialog("Apagar \"\(siteToDelete?.name ?? "")\"?", isPresented: Binding(
@@ -167,6 +170,7 @@ struct ContentView: View {
         case .importSites: showImport = true
         case .connectLive: connectAddress = ""
         case .cpanel: showCPanel = true
+        case .restoreBackup: showRestore = true
         }
     }
 }
@@ -985,7 +989,7 @@ struct Banner: View {
 }
 
 /// `what`: o que é, em minúsculas ("palavra-passe do WordPress"), para os botões dizerem o que copiam/mostram.
-private struct SecretText: View {
+struct SecretText: View {
     let value: String
     let what: String
     @State private var revealed = false
@@ -1602,12 +1606,13 @@ struct CPanelView: View {
 
 /// Secções das Definições, listadas na barra lateral como nas Definições do Sistema.
 enum SettingsPane: String, CaseIterable, Identifiable {
-    case general, newSites, skills, apps, advanced
+    case general, backup, newSites, skills, apps, advanced
     var id: Self { self }
 
     var title: String {
         switch self {
         case .general: L("Geral")
+        case .backup: L("Backup")
         case .newSites: L("Novos sites")
         case .skills: L("Habilidades")
         case .apps: L("Aplicações")
@@ -1618,6 +1623,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     fileprivate var symbol: String {
         switch self {
         case .general: "gearshape.fill"
+        case .backup: "externaldrive.fill"
         case .newSites: "plus.square.on.square.fill"
         case .skills: "sparkles"
         case .apps: "square.grid.2x2.fill"
@@ -1628,6 +1634,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     fileprivate var color: Color {
         switch self {
         case .general: .gray
+        case .backup: .green
         case .newSites: .blue
         case .skills: .indigo
         case .apps: .purple
@@ -1686,6 +1693,7 @@ private struct SettingsPaneView: View {
         Group {
             switch pane {
             case .general: GeneralSettings()
+            case .backup: BackupSettings()
             case .newSites: NewSiteSettings()
             case .skills: SkillsSettings()
             case .apps: AppsSettings()

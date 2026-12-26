@@ -110,6 +110,14 @@ final class LiveStore: ObservableObject {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path) // contém palavras-passe
     }
 
+    /// Ligações vindas de um backup: só entram as que não existirem já.
+    func addMissing(_ saved: [LiveSite]) {
+        let new = saved.filter { site in !sites.contains { $0.id == site.id || ($0.restBase == site.restBase && $0.user == site.user) } }
+        guard !new.isEmpty else { return }
+        sites = (sites + new).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        save()
+    }
+
     /// Fora do Porta-chaves: numa app assinada ad hoc cada compilação é outra app para o macOS, que pedia a palavra-passe
     /// do Mac por cada site a cada atualização.
     private func password(for site: LiveSite) -> String? {

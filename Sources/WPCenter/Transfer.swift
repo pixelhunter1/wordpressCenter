@@ -121,11 +121,14 @@ extension SiteStore {
 
     /// Lê o ficheiro, cria o site em `directory`/<slug do nome> e regista-o. Devolve o site novo.
     /// `database`: o servidor gerido a usar em vez do escolhido automaticamente.
-    func importSite(from archive: URL, name: String, into directory: URL? = nil, database: DatabaseConfig? = nil) async throws -> Site {
+    /// `restoring`: o site e o wp-config.php guardados num backup. Fica com a mesma pasta, identificação, porta, palavra-passe e
+    /// chaves; só a base de dados é sempre nova, para nunca escrever por cima de uma que já exista.
+    func importSite(from archive: URL, name: String, into directory: URL? = nil, database: DatabaseConfig? = nil,
+                    restoring: (site: Site, config: String)? = nil) async throws -> Site {
         let directory = directory ?? Self.defaultDirectory
         let fm = FileManager.default
         let name = name.trimmingCharacters(in: .whitespaces)
-        let slug = Self.slug(name)
+        let slug = restoring?.site.folder.lastPathComponent ?? Self.slug(name)
         guard !slug.isEmpty else { throw AppError("Indique um nome para o site.") }
         let folder = directory.appendingPathComponent(slug)
         guard !fm.fileExists(atPath: folder.path) else { throw AppError("Já existe uma pasta em \(folder.path).") }
@@ -159,7 +162,7 @@ extension SiteStore {
             }
 
             let configURL = folder.appendingPathComponent("wp-config.php")
-            let original = content.wpConfig.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+            let original = restoring?.config ?? content.wpConfig.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
             // Sem SQL (SQLite) o prefixo das tabelas só se sabe pelo wp-config.
             let prefix = content.tablePrefix ?? (settings["table_prefix"] as? String) ?? "wp_"
             var config = original ?? Self.wpConfig(for: db)
@@ -181,6 +184,18 @@ extension SiteStore {
             // Passos da importação com o PHP incluído e sem plugins: a versão do site pode ainda não estar instalada.
             var site = Site(name: name, path: folder.path, port: nextFreePort(), adminPassword: "",
                             wpVersion: Runtime.wordPressVersion(at: folder), database: db)
+            if let saved = restoring?.site {
+                let kept = Self.isPortFree(saved.port) && !sites.contains { $0.port == saved.port }
+                (site.id, site.createdAt, site.phpVersion) = (saved.id, saved.createdAt, saved.phpVersion)
+                (site.adminUser, site.adminPassword) = (saved.adminUser, saved.adminPassword)
+                if kept { site.port = saved.port } else {
+                    try await replaceURLs(in: site)
+                    try config.replacingOccurrences(of: "localhost:\(saved.port)", with: "localhost:\(site.port)") // WP_HOME e afins
+                        .write(to: configURL, atomically: true, encoding: .utf8)
+                }
+                try add(site)
+                return site
+            }
             try await replaceURLs(in: site)
             // A palavra-passe de origem é desconhecida: uma nova para o primeiro administrador. Se falhar fica "Repor acesso".
             let password = Self.strongPassword()
@@ -455,7 +470,9 @@ extension SiteStore {
         }
         var hosts: [String] = []
         for option in ["home", "siteurl"] {
-            guard let url = URL(string: try await wp(["option", "get", option])), let host = url.host else { continue }
+            // A última linha: com o WP_DEBUG ligado, os avisos do PHP vêm antes do endereço.
+            let value = try await wp(["option", "get", option]).split(separator: "\n").last.map(String.init) ?? ""
+            guard let url = URL(string: value), let host = url.host else { continue }
             let full = url.port.map { "\(host):\($0)" } ?? host
             if !hosts.contains(full) { hosts.append(full) }
         }

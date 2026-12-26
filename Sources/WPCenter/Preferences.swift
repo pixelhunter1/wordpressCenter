@@ -53,6 +53,15 @@ enum Prefs {
     static let localSitesExpandedKey = "localSitesExpanded"
     static let liveSitesExpandedKey = "liveSitesExpanded"
 
+    static let backupDailyKey = "backupDaily"
+    static let backupICloudKey = "backupICloud"
+    static let backupFolderKey = "backupFolder"
+    static let backupExtraFoldersKey = "backupExtraFolders"
+    static let backupKeySavedKey = "backupKeySaved"
+    static let backupLastDateKey = "backupLastDate"
+    static let backupLastAttemptKey = "backupLastAttempt"
+    static let backupIssuesKey = "backupIssues"
+
     private static var defaults: UserDefaults { .standard }
 
     static var launchBehavior: LaunchBehavior { LaunchBehavior(rawValue: defaults.string(forKey: launchBehaviorKey) ?? "") ?? .none }
@@ -65,6 +74,50 @@ enum Prefs {
     static var lastRunningSites: [UUID] {
         get { (defaults.stringArray(forKey: lastRunningSitesKey) ?? []).compactMap(UUID.init(uuidString:)) }
         set { defaults.set(newValue.map(\.uuidString), forKey: lastRunningSitesKey) }
+    }
+
+    // MARK: Backup
+
+    /// Pasta normal dentro do iCloud Drive: quem envia e apaga na nuvem é o macOS, por isso não é preciso assinatura nem conta na app.
+    static let iCloudBackups = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/WP Center Backups")
+    static var hasICloudDrive: Bool { FileManager.default.fileExists(atPath: iCloudBackups.deletingLastPathComponent().path) }
+
+    static var backupDaily: Bool { defaults.bool(forKey: backupDailyKey) }
+    static var backupDestinations: [URL] {
+        (defaults.bool(forKey: backupICloudKey) ? [iCloudBackups] : [])
+            + (defaults.string(forKey: backupFolderKey)?.nonEmpty.map { [URL(fileURLWithPath: $0)] } ?? [])
+    }
+    static var backupExtraFolders: [URL] {
+        get { (defaults.stringArray(forKey: backupExtraFoldersKey) ?? []).map { URL(fileURLWithPath: $0) } }
+        set { defaults.set(newValue.map(\.path), forKey: backupExtraFoldersKey) }
+    }
+    static var backupLastDate: Date? {
+        get { defaults.object(forKey: backupLastDateKey) as? Date }
+        set { defaults.set(newValue, forKey: backupLastDateKey) }
+    }
+    static var backupLastAttempt: Date? {
+        get { defaults.object(forKey: backupLastAttemptKey) as? Date }
+        set { defaults.set(newValue, forKey: backupLastAttemptKey) }
+    }
+    /// O que correu mal na última cópia; vazio se ficou completa.
+    static var backupIssues: [String] {
+        get { defaults.stringArray(forKey: backupIssuesKey) ?? [] }
+        set { defaults.set(newValue, forKey: backupIssuesKey) }
+    }
+
+    /// As preferências que fazem sentido noutro Mac. As do backup ficam de fora: lá ainda não há chave nem destinos confirmados.
+    private static let portableKeys = [launchBehaviorKey, quitBehaviorKey, showMenuBarKey, browserKey, editorKey, terminalKey, defaultEngineKey,
+                                       defaultVersionKey, defaultPHPKey, defaultAdminUserKey, askExportLocationKey, disabledSkillsKey, shareDomainKey]
+    static var portable: [String: Any] {
+        Dictionary(uniqueKeysWithValues: portableKeys.compactMap { key in defaults.object(forKey: key).map { (key, $0) } })
+    }
+
+    /// Só preenche o que ainda não foi escolhido neste Mac.
+    static func addMissing(_ saved: [String: Any]) {
+        for key in portableKeys where defaults.object(forKey: key) == nil {
+            if let value = saved[key] { defaults.set(value, forKey: key) }
+        }
     }
 
     // MARK: Habilidades

@@ -74,6 +74,7 @@ database version and PHP version as your hosting, and one click produces a
 | **Export to cPanel** | Drives the WPvivid plugin to produce a clean backup and fixes MySQL 8-only collations that MariaDB rejects. |
 | **Status and storage** | Each site shows the WordPress, plugin and theme updates WordPress already knows about, whether debug mode is on, and how much disk space uploads, the database, plugins and WPvivid backups use, with one click to delete older backups. |
 | **Move between Macs** | Export a whole site (files, database, PHP and engine) into one `.zip` and import it into WP Center on another Mac. |
+| **Full backup** | One encrypted file with every site, database, live-site connection and setting, saved once a day to iCloud Drive or any folder. The latest copy replaces the previous one, and a new Mac gets everything back from it. |
 | **Duplicate** | A full copy of a site (files and database) with its own address and password, to try things without touching the original. |
 | **Import from cPanel** | Turns a WPvivid backup made on the server into a local site in one step, with local URLs and a new admin password. Exports from Studio, Local and other WP Centers work too. |
 | **Email catcher** | Every email sent by WordPress lands in a bundled [Mailpit](https://mailpit.axllent.org/) inbox. Nothing leaves your Mac. |
@@ -319,6 +320,7 @@ running after the command exits, and the app and `wpc` can stop each other's ser
 | Pane | What you can configure |
 |---|---|
 | **General** | Open at login · what happens when WP Center opens (resume the sites that were running, or start none) and when it quits (stop the sites, or keep them running) · menu bar icon · export folder. |
+| **Backup** | Encrypted backup of everything, once a day or on demand, to iCloud Drive and/or another folder · the backup key · extra folders to include. Restore with **File → Restore from Backup…**. |
 | **New Sites** | Sites folder · default database engine, version and PHP version, to match your cPanel server. |
 | **Skills** | Skills for AI agents, copied into each site's `.claude/skills` and `.agents/skills`. Turning one off removes it from every site. |
 | **Apps** | Browser, code editor and terminal used by Open Site, WP Admin, Open in Editor and Open in Terminal. |
@@ -376,6 +378,8 @@ running after the command exits, and the app and `wpc` can stop each other's ser
   answer administrators, and its WP Admin sign-in code is single-use, valid for 60 seconds and stored only as a
   SHA-256 hash.
 - **Managed databases** give root access only through a local Unix socket, with no password and no network access.
+- **Backups** are encrypted (AES-256) before they leave the Mac. Only the key shown in **Settings → Backup** opens them, so
+  keep it outside the Mac. The app writes to a normal folder; with iCloud Drive, macOS does the upload.
 - **Credentials** are stored in `sites.json` and `live-sites.json` with owner-only permissions and passed to helpers through environment variables.
 
 ## Project structure
@@ -387,6 +391,8 @@ Sources/WPCenter/
   Database.swift     database engines and the official cPanel version table
   CLI.swift          the wpc command
   Transfer.swift     import from Studio, Local, WPvivid and WP Center, export for another WP Center, duplicate
+  Backup.swift       BackupCenter: the full encrypted backup, its destinations and the restore
+  BackupViews.swift  Settings → Backup and the restore sheet
   Live.swift         LiveStore: connected live sites and their REST API
   LiveViews.swift    the Live Sites views
   Preferences.swift  settings, login item, browser/editor/terminal choice

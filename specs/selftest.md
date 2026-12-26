@@ -4,7 +4,7 @@ type: module-design
 status: draft
 title: The --selftest suite
 parent: architecture
-depends-on: [site-lifecycle, site-access, transfer, sharing, managed-databases]
+depends-on: [site-lifecycle, site-access, transfer, backup, sharing, managed-databases]
 ---
 
 # The `--selftest` suite

@@ -120,7 +120,8 @@ enum Runtime {
     }
 
     /// Corre um executável até terminar e devolve (código de saída, stdout+stderr).
-    static func exec(_ executable: URL, _ args: [String], cwd: URL? = nil, env: [String: String] = [:]) async throws -> (Int32, String) {
+    static func exec(_ executable: URL, _ args: [String], cwd: URL? = nil, env: [String: String] = [:],
+                     stdin: Data? = nil) async throws -> (Int32, String) {
         try await Task.detached {
             let p = Process()
             p.executableURL = executable
@@ -133,7 +134,13 @@ enum Runtime {
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = pipe // um só pipe: evita bloqueio quando um dos buffers enche
+            let input = stdin.map { _ in Pipe() }
+            if let input { p.standardInput = input }
             try p.run()
+            if let stdin, let input { // só textos curtos (uma chave): cabem no buffer do pipe
+                try? input.fileHandleForWriting.write(contentsOf: stdin)
+                try? input.fileHandleForWriting.close()
+            }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
             return (p.terminationStatus, String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
@@ -295,7 +302,7 @@ final class SiteStore: ObservableObject {
     @Published private(set) var processes: [UUID: Process] = [:]
     @Published var errorMessage: String?
     /// Pedido de um menu para a janela principal: Definições (⌘,), Novo site (⌘N), importar, referência do cPanel (Ajuda).
-    enum WindowRequest { case settings, newSite, importSites, connectLive, cpanel }
+    enum WindowRequest { case settings, newSite, importSites, connectLive, cpanel, restoreBackup }
     @Published var windowRequest: WindowRequest?
 
     let storage: URL
@@ -390,7 +397,7 @@ final class SiteStore: ObservableObject {
         if !foreign.isEmpty { sites += foreign }
     }
 
-    static var defaultDirectory: URL {
+    nonisolated static var defaultDirectory: URL {
         get {
             UserDefaults.standard.url(forKey: "sitesDirectory")
                 ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("WP Center")
@@ -1040,6 +1047,15 @@ final class SiteStore: ObservableObject {
         p.terminate()
         databaseServers[server] = nil
         throw AppError("\(server.title) não arrancou. Registo: \(errorLog.path)")
+    }
+
+    /// Para os servidores que só arrancaram para um backup (os que não estavam em `before`), se nenhum site os estiver a usar.
+    func stopIdleServers(startedAfter before: Set<LocalServer>) {
+        let used = Set(sites.filter { $0.database.engine.needsServer && isRunning($0) }.map { LocalServer($0.database) })
+        for (server, process) in databaseServers where !before.contains(server) && !used.contains(server) {
+            process.terminate()
+            databaseServers[server] = nil
+        }
     }
 
     /// Com PHP_CLI_SERVER_WORKERS o `php -S` cria processos filhos que sobrevivem a um SIGTERM ao pai.
